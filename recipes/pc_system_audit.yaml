@@ -1,0 +1,14 @@
+version: "1.0.0"
+title: "Windows PC System & Screen Audit"
+description: "Non-coding desktop automation recipe: inspects OS health, active windows, listening ports, and reads current screen via offline ReefOCR 1.0.0."
+mode: "pc_ops"
+max_turns: 6
+parameters:
+  - key: focus_note
+    description: "Optional specific process or port to check"
+    required: false
+    default: "general system overview"
+prompt: |
+  Run call_extended_tool('system_info', {}), call_extended_tool('desktop_windows', {}), and read_screen(mode='ocr').
+  Focus on: {{focus_note}}.
+  Summarize the Windows environment, open applications, and key OCR findings in 4 crisp bullet points.

@@ -1,0 +1,34 @@
+# Build & IDE runtime artifacts
+/target/
+**/target/
+*.old.exe
+dist/
+ide-runtime/
+node_modules/
+
+# Local runtime state & personal configs (seeded from config/*.default.* on first run)
+.reef/
+.agents/
+agent-workspace/
+config/system.toml
+config/providers.toml
+config/mcp_servers.json
+config/rules.md
+config/secrets.toml
+
+# Large local offline STT models (bundled in Reef-Setup installer; optional via scripts/install_stt_models.ps1)
+STT/models/
+
+# Logs, temp files, secrets & shortcuts
+*.log
+*.jsonl
+*.tmp
+.env
+.env.*
+*.lnk
+
+# Benchmark run outputs & generated fixtures
+benchmarks/results/
+benchmarks/fixtures/**
+!benchmarks/fixtures/mcp_re_225_server.mjs
+benchmarks/fixtures_v150/

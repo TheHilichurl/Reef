@@ -1,0 +1,14 @@
+version: "1.0.0"
+title: "Git Diff & Code Quality Review"
+description: "Inspects uncommitted git changes and produces a concise severity-grouped code review."
+mode: "plan"
+max_turns: 6
+parameters:
+  - key: scope
+    description: "Optional subdirectory to restrict git_diff"
+    required: false
+    default: ""
+prompt: |
+  Run git_status and git_diff (path="{{scope}}").
+  Review the changes for correctness, concurrency bugs, security issues, and missing tests.
+  Output a concise Markdown report grouped by Critical, Warning, and Suggestion.

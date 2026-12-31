@@ -1,0 +1,16 @@
+{
+  "files.watcherExclude": {
+    "**/target/**": true,
+    "**/.reef/**": true,
+    "**/agent-workspace/**": true,
+    "**/OCR/models/**": true
+  },
+  "search.exclude": {
+    "**/target": true,
+    "**/OCR/models": true,
+    "**/reference": true
+  },
+  "rust-analyzer.linkedProjects": [
+    "./Cargo.toml"
+  ]
+}

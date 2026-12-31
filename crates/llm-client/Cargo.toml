@@ -1,0 +1,28 @@
+[package]
+name = "llm-client"
+version.workspace = true
+edition.workspace = true
+description = "Unified async LLM API client supporting OpenAI-compatible, Anthropic Messages, and Gemini GenerateContent SSE streaming + native tool calling"
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

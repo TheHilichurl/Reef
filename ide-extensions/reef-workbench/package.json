@@ -1,0 +1,146 @@
+{
+  "name": "reef-workbench",
+  "displayName": "Reef AI Workbench",
+  "description": "Built-in 3-pane AI Agent Workbench for Reef (multi-provider APIs, local tools, Zero-Token Code Index, External MCP Turbo Bridge, Interactive Hunk Review, ReefOCR, ReefSTT 2.0, Reefy Mascot & Live RGB Coral Icon Engine).",
+  "version": "1.5.2",
+  "publisher": "reef",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:reef.workbenchView",
+    "onCommand:reef.openRightPanel",
+    "onCommand:reef.openInEditorTab",
+    "onCommand:reef.openApiKeySetup",
+    "onCommand:reef.openThemePicker",
+    "onCommand:reef.askSelection",
+    "onCommand:reef.addSelection",
+    "onCommand:reef.fixProblems"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "reef-workbench",
+          "title": "Reef",
+          "icon": "icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "reef-workbench": [
+        {
+          "type": "webview",
+          "id": "reef.workbenchView",
+          "name": "Reef"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "reef.openRightPanel",
+        "title": "Reef: Focus AI Panel"
+      },
+      {
+        "command": "reef.openInEditorTab",
+        "title": "Reef: Open AI Panel in Editor Tab"
+      },
+      {
+        "command": "reef.openApiKeySetup",
+        "title": "Reef: Connect API Key (1-Click Setup)"
+      },
+      {
+        "command": "reef.openThemePicker",
+        "title": "Reef: Customize Theme, Pixel 2D Style & RGB Coral Icon"
+      },
+      {
+        "command": "reef.openReefySettings",
+        "title": "Reef: Customize Reefy Mascot"
+      },
+      {
+        "command": "reef.newChat",
+        "title": "Reef: New Session"
+      },
+      {
+        "command": "reef.askSelection",
+        "title": "Reef: Explain / Fix Selection"
+      },
+      {
+        "command": "reef.addSelection",
+        "title": "Reef: Add Selection to Chat"
+      },
+      {
+        "command": "reef.fixProblems",
+        "title": "Reef: Fix Workspace Diagnostics"
+      },
+      {
+        "command": "reef.companion.roamToChat",
+        "title": "Reef Companion: Return to Chat Perch"
+      },
+      {
+        "command": "reef.companion.roamToExplorer",
+        "title": "Reef Companion: Roam to Explorer"
+      },
+      {
+        "command": "reef.companion.roamToEditor",
+        "title": "Reef Companion: Roam to Active Code Editor"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "reef.askSelection",
+          "when": "editorHasSelection",
+          "group": "1_reef@1"
+        },
+        {
+          "command": "reef.addSelection",
+          "when": "editorHasSelection",
+          "group": "1_reef@2"
+        },
+        {
+          "command": "reef.fixProblems",
+          "group": "1_reef@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "reef.openRightPanel",
+        "key": "ctrl+alt+o",
+        "mac": "cmd+alt+o"
+      },
+      {
+        "command": "reef.askSelection",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "Reef",
+      "properties": {
+        "reef.daemonExe": {
+          "type": "string",
+          "default": "",
+          "description": "Path to reef.exe daemon binary."
+        },
+        "reef.configRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Reef config/recipes root."
+        },
+        "reef.pipeName": {
+          "type": "string",
+          "default": "\\\\.\\pipe\\reef_mcp",
+          "description": "Windows Named Pipe for Reef MCP daemon."
+        }
+      }
+    }
+  }
+}

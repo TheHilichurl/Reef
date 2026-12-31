@@ -1,0 +1,20 @@
+# OCR Runtime Third-Party Notices
+
+The Windows OCR runtime bundles the ONNX model and runtime binaries listed below.
+No Python or PaddlePaddle runtime is required.
+
+## PaddleOCR PP-OCRv6
+
+- Project: PaddleOCR — https://github.com/PaddlePaddle/PaddleOCR
+- License: Apache License 2.0 — https://github.com/PaddlePaddle/PaddleOCR/blob/main/LICENSE
+
+The bundled detection (`det.onnx`) and recognition (`vi_en_rec.onnx`, `ppocrv6_medium_rec.onnx`)
+models derive from PP-OCRv6 architectures and dictionaries adapted for offline ONNX inference.
+
+## Microsoft ONNX Runtime
+
+Retained under the MIT License:
+
+- Project: ONNX Runtime — https://github.com/microsoft/onnxruntime
+- Runtime file: `onnxruntime.dll` (Windows x64)
+- License: MIT — https://github.com/microsoft/onnxruntime/blob/main/LICENSE

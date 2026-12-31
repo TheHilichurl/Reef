@@ -1,0 +1,244 @@
+{
+  "name": "reef-companion-sdk",
+  "version": "6.5.0",
+  "character": "Coral",
+  "nativeSize": 80,
+  "targetFps": 30,
+  "skins": [
+    {
+      "id": "techwear",
+      "label": "Reef Onyx",
+      "defaultSleeveHex": "#313A50"
+    },
+    {
+      "id": "hoodie",
+      "label": "Dev Hoodie",
+      "defaultSleeveHex": "#39425A"
+    },
+    {
+      "id": "haori",
+      "label": "Cyber Haori",
+      "defaultSleeveHex": "#3D415E"
+    },
+    {
+      "id": "cafe",
+      "label": "Tech Cafe",
+      "defaultSleeveHex": "#939196"
+    },
+    {
+      "id": "sailor",
+      "label": "Cyber Sailor",
+      "defaultSleeveHex": "#39425E"
+    },
+    {
+      "id": "pajama",
+      "label": "Shark Pajama",
+      "defaultSleeveHex": "#759097"
+    },
+    {
+      "id": "cardigan",
+      "label": "Cozy Cardigan",
+      "defaultSleeveHex": "#D4B09A"
+    }
+  ],
+  "hairStyles": [
+    {
+      "id": "long_wave",
+      "label": "Long Wave"
+    },
+    {
+      "id": "short_bob",
+      "label": "Short Bob"
+    },
+    {
+      "id": "twin_tails",
+      "label": "Twin-Tails"
+    },
+    {
+      "id": "high_ponytail",
+      "label": "High Ponytail"
+    }
+  ],
+  "cosmetics": [
+    {
+      "id": "glasses",
+      "label": "Dev Glasses"
+    },
+    {
+      "id": "shades",
+      "label": "Pixel Shades"
+    },
+    {
+      "id": "halo",
+      "label": "Cyber Halo"
+    },
+    {
+      "id": "bow",
+      "label": "Accent Bow"
+    },
+    {
+      "id": "scarf",
+      "label": "Reef Scarf"
+    },
+    {
+      "id": "headphones",
+      "label": "Studio Cans"
+    },
+    {
+      "id": "beret",
+      "label": "Artist Beret"
+    },
+    {
+      "id": "star_clip",
+      "label": "Holo Star"
+    }
+  ],
+  "states": {
+    "idle": [
+      "idle_stand",
+      "idle_tea",
+      "idle_sleep",
+      "idle_stretch",
+      "idle_read",
+      "idle_music"
+    ],
+    "work": [
+      "coding_1",
+      "coding_2",
+      "thinking_1",
+      "thinking_2",
+      "review_1",
+      "review_2",
+      "search_1",
+      "search_2",
+      "building",
+      "deploying",
+      "waiting",
+      "error"
+    ],
+    "interactive": [
+      "interact_headpat",
+      "interact_snack",
+      "interact_highfive"
+    ],
+    "expressions": [
+      "expr_happy",
+      "expr_smug",
+      "expr_shocked",
+      "expr_confused",
+      "expr_shy",
+      "expr_proud",
+      "expr_proud_smug",
+      "expr_annoyed",
+      "expr_starry"
+    ],
+    "offline": [
+      "dead"
+    ]
+  },
+  "assetCount": 102,
+  "assets": [
+    "base_body",
+    "face_annoyed",
+    "face_blink",
+    "face_confused",
+    "face_dead",
+    "face_happy",
+    "face_neutral",
+    "face_proud",
+    "face_proud_smug",
+    "face_shocked",
+    "face_shy",
+    "face_sleep",
+    "face_smug",
+    "face_starry",
+    "hair_accent_high_ponytail",
+    "hair_accent_long_wave",
+    "hair_accent_short_bob",
+    "hair_accent_twin_tails",
+    "hair_back_high_ponytail",
+    "hair_back_long_wave",
+    "hair_back_short_bob",
+    "hair_back_twin_tails",
+    "hair_front_high_ponytail",
+    "hair_front_long_wave",
+    "hair_front_short_bob",
+    "hair_front_twin_tails",
+    "hand_both_up",
+    "hand_cheeks_shock",
+    "hand_chin_think",
+    "hand_down_left",
+    "hand_down_right",
+    "hand_thumbs_up",
+    "hand_wave_wait",
+    "horns_coral",
+    "outfit_arm_l_accent_cafe",
+    "outfit_arm_l_accent_cardigan",
+    "outfit_arm_l_accent_haori",
+    "outfit_arm_l_accent_hoodie",
+    "outfit_arm_l_accent_pajama",
+    "outfit_arm_l_accent_sailor",
+    "outfit_arm_l_accent_techwear",
+    "outfit_arm_l_cafe",
+    "outfit_arm_l_cardigan",
+    "outfit_arm_l_haori",
+    "outfit_arm_l_hoodie",
+    "outfit_arm_l_pajama",
+    "outfit_arm_l_sailor",
+    "outfit_arm_l_techwear",
+    "outfit_arm_r_accent_cafe",
+    "outfit_arm_r_accent_cardigan",
+    "outfit_arm_r_accent_haori",
+    "outfit_arm_r_accent_hoodie",
+    "outfit_arm_r_accent_pajama",
+    "outfit_arm_r_accent_sailor",
+    "outfit_arm_r_accent_techwear",
+    "outfit_arm_r_cafe",
+    "outfit_arm_r_cardigan",
+    "outfit_arm_r_haori",
+    "outfit_arm_r_hoodie",
+    "outfit_arm_r_pajama",
+    "outfit_arm_r_sailor",
+    "outfit_arm_r_techwear",
+    "outfit_torso_accent_cafe",
+    "outfit_torso_accent_cardigan",
+    "outfit_torso_accent_haori",
+    "outfit_torso_accent_hoodie",
+    "outfit_torso_accent_pajama",
+    "outfit_torso_accent_sailor",
+    "outfit_torso_accent_techwear",
+    "outfit_torso_cafe",
+    "outfit_torso_cardigan",
+    "outfit_torso_haori",
+    "outfit_torso_hoodie",
+    "outfit_torso_pajama",
+    "outfit_torso_sailor",
+    "outfit_torso_techwear",
+    "prop_anvil",
+    "prop_bed_bg",
+    "prop_bed_fg",
+    "prop_bed_trim",
+    "prop_book",
+    "prop_coding_fg",
+    "prop_dead_accent",
+    "prop_dead_body",
+    "prop_dead_skin",
+    "prop_hammer",
+    "prop_magnifier",
+    "prop_radar_visor",
+    "prop_rocket",
+    "prop_taiyaki",
+    "prop_taiyaki_eat1",
+    "prop_taiyaki_eat2",
+    "prop_tea_table",
+    "prop_teacup_hand",
+    "prop_zabuton",
+    "sleeve_both_up",
+    "sleeve_cheeks_shock",
+    "sleeve_chin_think",
+    "sleeve_thumbs_up",
+    "sleeve_wave_wait",
+    "tail_accent_3f",
+    "tail_body_3f"
+  ]
+}

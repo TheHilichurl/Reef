@@ -1,0 +1,13 @@
+[package]
+name = "patch-engine"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "V4A structured multi-file patch parser & applier (adapted from openai/codex codex-rs/apply-patch) integrated with harness-core atomic CRUD backups"
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "agent-engine"
+version.workspace = true
+edition.workspace = true
+description = "Clean API-native multi-turn agent orchestrator over harness-core and llm-client"
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+patch-engine = { path = "../patch-engine" }
+llm-client = { path = "../llm-client" }
+futures-util.workspace = true
+reqwest.workspace = true
+base64 = "0.22"
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,4 @@
+# Reef IDE provider configuration template.
+# Add your API keys through Reef Settings -> API Keys (encrypted per-user via Windows DPAPI),
+# or via CLI: `reef auth add --preset openai --stdin`
+endpoints = []

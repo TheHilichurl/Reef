@@ -1,0 +1,22 @@
+[package]
+name = "mcp-server"
+version.workspace = true
+edition.workspace = true
+description = "JSON-RPC 2.0 MCP Server (Windows Named Pipe + stdio) with live streaming events serving Reef IDE and external Co-Work clients"
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+patch-engine = { path = "../patch-engine" }
+llm-client = { path = "../llm-client" }
+agent-engine = { path = "../agent-engine" }
+reqwest.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+ulid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

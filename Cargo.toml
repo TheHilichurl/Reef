@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/harness-core",
+    "crates/patch-engine",
+    "crates/llm-client",
+    "crates/agent-engine",
+    "crates/mcp-server",
+    "crates/desktop-app",
+]
+
+[workspace.package]
+version = "1.5.2"
+edition = "2021"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+ulid = "1"
+chrono = { version = "0.4", features = ["serde"] }
+notify = "6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+pdf-extract = "0.7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37"
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
