@@ -1,6 +1,7 @@
 const vscode = require("vscode");
 const net = require("net");
 const http = require("http");
+const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const cp = require("child_process");
@@ -16,6 +17,30 @@ const { ReefyWsBridge } = require("./reefy_ws_bridge.js");
 const DEFAULT_PIPE = "\\\\.\\pipe\\reef_mcp";
 const TELEMETRY_POLL_MS = 25000;
 let activePipeOverride = "";
+
+// Lightweight 200-event sanitized UX diagnostics ring buffer (zero prompts, code, or API keys)
+const UX_DIAG_MAX = 200;
+const uxDiagRing = [];
+function recordUxDiag(source, kind, meta = {}) {
+  try {
+    const safeMeta = {};
+    if (meta && typeof meta === "object") {
+      for (const [k, v] of Object.entries(meta)) {
+        if (typeof v === "number" || typeof v === "boolean") safeMeta[k] = v;
+        else if (typeof v === "string") safeMeta[k] = v.slice(0, 120);
+      }
+    }
+    uxDiagRing.push({
+      ts: new Date().toISOString(),
+      src: String(source || "ext").slice(0, 16),
+      kind: String(kind || "event").slice(0, 48),
+      meta: safeMeta,
+    });
+    if (uxDiagRing.length > UX_DIAG_MAX) {
+      uxDiagRing.splice(0, uxDiagRing.length - UX_DIAG_MAX);
+    }
+  } catch {}
+}
 
 function getConfig() {
   return vscode.workspace.getConfiguration("reef");
@@ -41,10 +66,26 @@ function getPipePath() {
   return String(process.env.REEF_PIPE_NAME || "").trim() || getConfig().get("pipeName") || DEFAULT_PIPE;
 }
 
+function isEmptyWorkspaceWindow() {
+  const folders = vscode.workspace.workspaceFolders;
+  return !(folders && folders.length > 0);
+}
+
+function getNeutralScratchWorkspace() {
+  const base =
+    String(process.env.APPDATA || "").trim() ||
+    path.join(os.homedir(), ".reef");
+  const scratchDir = path.join(base, "Reef", "scratch");
+  try {
+    fs.mkdirSync(scratchDir, { recursive: true });
+  } catch {}
+  return scratchDir;
+}
+
 function getWorkspaceRoot() {
   const folders = vscode.workspace.workspaceFolders;
   if (folders && folders.length > 0) return folders[0].uri.fsPath;
-  return getConfig().get("configRoot") || process.cwd();
+  return getNeutralScratchWorkspace();
 }
 
 function detectPortableInstallRoot() {
@@ -163,12 +204,14 @@ function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride, ab
         };
       }
 
+      const startedAt = Date.now();
       const armIdleTimer = () => {
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           if (!settled) {
             settled = true;
             sock.destroy();
+            recordUxDiag("ext", "rpc_timeout", { tool: toolName, ms: Date.now() - startedAt });
             reject(new Error(`Timeout waiting for ${toolName}`));
           }
         }, effectiveIdleMs);
@@ -219,6 +262,10 @@ function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride, ab
           if (msg.id === reqId && !settled) {
             settled = true;
             if (timer) clearTimeout(timer);
+            const elapsedMs = Date.now() - startedAt;
+            if (elapsedMs > 2000 && toolName !== "agent_run" && toolName !== "stt_mic_stop") {
+              recordUxDiag("ext", "slow_rpc", { tool: toolName, ms: elapsedMs });
+            }
             sock.end();
             if (msg.error) {
               reject(new Error(msg.error.message || JSON.stringify(msg.error)));
@@ -478,6 +525,7 @@ function buildWorkbenchHtml(webview, extensionUri, initialBootstrap = null) {
       <div class="steps-list" id="planList"></div>
     </details>
 
+    <div id="wsContextBanner" class="ws-context-banner" style="display:none"></div>
     <div id="schedBannerHost"></div>
     <div class="pane active" id="pane-chat"></div>
     <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" data-tip="Jump to latest" aria-label="Jump to latest">
@@ -808,8 +856,12 @@ class ReefWorkbenchHost {
       updatedAt: Date.now(),
     };
     this._companionListeners = new Set();
+    const initialEmptyWin = isEmptyWorkspaceWindow();
+    const initialWsPath = initialEmptyWin ? "" : getWorkspaceRoot();
     this.reefyBridge = new ReefyWsBridge({
       bridgeFilePath: path.join(resolveConfigRoot(), "ide-runtime", "data", "reefy-bridge.json"),
+      workspacePath: initialWsPath,
+      workspaceName: initialWsPath ? path.basename(initialWsPath) : "",
       getInitialSnapshot: () => this._buildReefySnapshot(),
       onClientCountChange: (cnt) => {
         this.postAll({
@@ -2154,7 +2206,14 @@ Write-Output ("OK:" + $w + "x" + $ht)
             if (ev.event === "schedule_triggered") {
               this.postAll({ type: "reefEvent", data: ev });
               try {
-                vscode.window.showInformationMessage(`Reef scheduled task triggered: ${ev.name || ev.schedule_id}`);
+                if (this.notifyOnComplete !== false) {
+                  this._sendOsDesktopNotification({
+                    title: `${brand.BRAND.name} · Scheduled Task`,
+                    body: String(ev.name || ev.schedule_id || "Scheduled task triggered"),
+                    kind: "done",
+                    silent: this.notifySound === false,
+                  });
+                }
               } catch {}
             }
           }
@@ -2292,33 +2351,114 @@ Write-Output ("OK:" + $w + "x" + $ht)
     } catch {}
   }
 
+  _sendFallbackWindowsToast(title, body, silent = false) {
+    if (process.platform !== "win32") return;
+    try {
+      const b64Title = Buffer.from(String(title || "Reef"), "utf8").toString("base64");
+      const b64Body = Buffer.from(String(body || ""), "utf8").toString("base64");
+      const audioTag = silent ? `<audio silent="true"/>` : "";
+      const ps = [
+        `$t=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Title}'))`,
+        `$b=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Body}'))`,
+        `$escT=[System.Security.SecurityElement]::Escape($t)`,
+        `$escB=[System.Security.SecurityElement]::Escape($b)`,
+        `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null`,
+        `[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null`,
+        `$xml = New-Object Windows.Data.Xml.Dom.XmlDocument`,
+        `$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$escT</text><text>$escB</text></binding></visual>${audioTag}</toast>")`,
+        `$toast = New-Object Windows.UI.Notifications.ToastNotification $xml`,
+        `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Reef.IDE').Show($toast)`,
+      ].join("; ");
+      cp.spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+        { windowsHide: true, stdio: "ignore", detached: true }
+      ).unref();
+    } catch {}
+  }
+
+  _sendOsDesktopNotification({ title, body, kind = "done", silent = false }) {
+    const wsName = isEmptyWorkspaceWindow() ? "" : path.basename(getWorkspaceRoot());
+    const cfgRoot = resolveConfigRoot();
+    const hookFile = path.join(cfgRoot, "ide-runtime", "resources", "app", "out", "reef-icon-hook.mjs");
+    const dataDir = path.join(cfgRoot, "ide-runtime", "data");
+    const notifySignal = path.join(dataDir, "reef-notify-signal.json");
+    const payload = {
+      id: `ntf_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`,
+      title: String(title || brand.BRAND.name).slice(0, 120),
+      body: String(body || "").slice(0, 240),
+      kind: String(kind || "done"),
+      silent: !!silent,
+      workspaceName: wsName,
+      ts: Date.now(),
+    };
+    const hookInstalled = fs.existsSync(hookFile) || (this.reefyBridge && this.reefyBridge.connectedCount > 0);
+    if (hookInstalled) {
+      try {
+        fs.mkdirSync(dataDir, { recursive: true });
+        const tmp = `${notifySignal}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+        try {
+          fs.renameSync(tmp, notifySignal);
+        } catch {
+          fs.writeFileSync(notifySignal, JSON.stringify(payload), "utf8");
+          try { fs.unlinkSync(tmp); } catch {}
+        }
+        return true;
+      } catch {}
+    }
+    this._sendFallbackWindowsToast(payload.title, payload.body, payload.silent);
+    return true;
+  }
+
   _notifyTaskComplete(kind = "done", detail = "") {
     if (process.env.REEF_UI_DRIVER_PORT) return;
     const wantNotify = this.notifyOnComplete !== false;
     const wantSound = this.notifySound !== false;
     if (!wantNotify && !wantSound) return;
 
-    const focused = !(vscode.window && vscode.window.state && vscode.window.state.focused === false);
+    const isVi = this._resolveReefyLang() === "vi";
+    const wsName = isEmptyWorkspaceWindow() ? "" : path.basename(getWorkspaceRoot());
+
+    if (wantNotify) {
+      // Genuine OS Desktop Notification (Windows Action Center toast — NEVER spam in-IDE toast bar!)
+      const title =
+        kind === "ask"
+          ? isVi
+            ? `${brand.BRAND.name} · Cần bạn xác nhận`
+            : `${brand.BRAND.name} · Input needed`
+          : wsName
+          ? `${brand.BRAND.name} · ${wsName}`
+          : brand.BRAND.name;
+      const body =
+        kind === "ask"
+          ? detail
+            ? String(detail)
+            : isVi
+            ? "Agent đang chờ câu trả lời của bạn để tiếp tục."
+            : "Agent is waiting for your reply to continue."
+          : detail
+          ? String(detail)
+          : isVi
+          ? "Đã hoàn thành công việc."
+          : "Task completed.";
+      this._sendOsDesktopNotification({
+        title,
+        body,
+        kind,
+        silent: !wantSound,
+      });
+      return;
+    }
+
+    // If desktop banner is disabled but completion sound is still enabled, play chime only
     if (wantSound) {
+      const focused = !(vscode.window && vscode.window.state && vscode.window.state.focused === false);
       if (focused && this.primaryChatWebview && this.views.has(this.primaryChatWebview)) {
         this.safePost(this.primaryChatWebview, { type: "playNotifySound", kind });
       } else {
         this._playNativeWindowsNotifySound(kind);
       }
-    }
-    if (wantNotify && vscode.window && typeof vscode.window.showInformationMessage === "function") {
-      const isVi = this._resolveReefyLang() === "vi";
-      const msg =
-        kind === "ask"
-          ? isVi
-            ? `${brand.BRAND.name}: Cần bạn xác nhận trước khi tiếp tục.`
-            : `${brand.BRAND.name}: Waiting for your input.`
-          : detail
-          ? `${brand.BRAND.name}: ${detail}`
-          : isVi
-          ? `${brand.BRAND.name}: Đã hoàn thành công việc.`
-          : `${brand.BRAND.name}: Task completed.`;
-      Promise.resolve(vscode.window.showInformationMessage(msg)).catch(() => {});
     }
   }
 
@@ -2369,10 +2509,15 @@ Write-Output ("OK:" + $w + "x" + $ht)
       });
     }
     this._pushReefyUpdate({ offline: this._reefyOffline });
+    const emptyWin = isEmptyWorkspaceWindow();
+    const currentWsPath = emptyWin ? "" : getWorkspaceRoot();
     const payload = {
       type: "status",
       online: st.online,
       caps: st.caps,
+      workspacePath: currentWsPath,
+      workspaceName: currentWsPath ? path.basename(currentWsPath) : "",
+      isEmptyWindow: emptyWin,
       nativeOverlayActive: !!(this.reefyBridge && this.reefyBridge.connectedCount > 0),
     };
     if (targetWebview) this.safePost(targetWebview, payload);
@@ -2711,6 +2856,14 @@ Write-Output ("OK:" + $w + "x" + $ht)
           break;
         }
         case "loadSession": {
+          // Cancel any in-flight run on another session before loading the selected conversation
+          for (const [activeSid, handle] of Array.from(this._activeRuns.entries())) {
+            if (activeSid && activeSid !== String(msg.sessionId || "")) {
+              recordUxDiag("ext", "cancel_on_session_switch", { from: activeSid.slice(0, 16) });
+              try { handle.abort(); } catch {}
+              callMcpPipe("cancel_job", { session_id: activeSid }, null, 2500, handle.pipeName).catch(() => {});
+            }
+          }
           const res = await callMcpPipe("session_load", {
             workspace: ws,
             session_id: msg.sessionId,
@@ -2719,13 +2872,35 @@ Write-Output ("OK:" + $w + "x" + $ht)
           break;
         }
         case "deleteSession": {
-          await callMcpPipe("session_delete", { workspace: ws, session_id: msg.sessionId });
+          const delSid = String(msg.sessionId || "").trim();
+          const activeHandle = delSid ? this._activeRuns.get(delSid) : null;
+          if (activeHandle) {
+            try { activeHandle.abort(); } catch {}
+            callMcpPipe("cancel_job", { session_id: delSid }, null, 2500, activeHandle.pipeName).catch(() => {});
+          }
+          await callMcpPipe("session_delete", { workspace: ws, session_id: delSid });
+          this.safePost(webview, { type: "sessionDeleted", sessionId: delSid });
           const res = await callMcpPipe("sessions_list", { workspace: ws, scope: "all" });
           this.safePost(webview, {
             type: "sessionsList",
             sessions: res.sessions || [],
             workspaceName: res.workspace_name || "",
           });
+          break;
+        }
+        case "openWorkspaceFolder": {
+          const targetDir = String(msg.path || "").trim();
+          if (!targetDir || !fs.existsSync(targetDir)) {
+            vscode.window.showWarningMessage(
+              `${brand.BRAND.name}: Folder not found (${targetDir || "empty path"}). It may have been moved or deleted.`
+            );
+            break;
+          }
+          try {
+            await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(targetDir), false);
+          } catch (e) {
+            vscode.window.showErrorMessage(`${brand.BRAND.name}: Unable to open folder: ${e.message || e}`);
+          }
           break;
         }
         case "renameSession": {
@@ -2771,6 +2946,7 @@ Write-Output ("OK:" + $w + "x" + $ht)
             type: "sessionRewound",
             sessionId: msg.sessionId,
             resendPrompt: msg.resendPrompt || "",
+            resendPayload: msg.resendPayload || null,
           });
           break;
         }
@@ -2868,8 +3044,7 @@ Write-Output ("OK:" + $w + "x" + $ht)
           await this.broadcastTelemetry(10);
           break;
         }
-        case "setActiveModel":
-        case "setModelEffort": {
+        case "setActiveModel": {
           if (msg.modelId) {
             const eff = String(msg.effort || "default").toLowerCase();
             const payload = {
@@ -2892,6 +3067,27 @@ Write-Output ("OK:" + $w + "x" + $ht)
           }
           break;
         }
+        case "setModelEffort": {
+          // Changing another model's default effort in Settings -> Models MUST NOT overwrite active_model!
+          if (msg.modelId) {
+            const modelId = String(msg.modelId).trim();
+            const eff = String(msg.effort || "default").toLowerCase();
+            const payload = {
+              model_efforts: { [modelId]: eff },
+            };
+            const curActive = String((this.cachedCaps && this.cachedCaps.active_model) || "").trim();
+            if (curActive && curActive === modelId) {
+              payload.active_effort = eff;
+              if (this.cachedCaps) {
+                this.cachedCaps = { ...this.cachedCaps, active_effort: eff };
+                this._persistCachedCaps();
+              }
+            }
+            await callMcpPipe("set_runtime_config", payload);
+            await this.refreshStatus();
+          }
+          break;
+        }
         case "setPermissionMode": {
           const pm = String(msg.permission || "turbo").toLowerCase();
           const settings =
@@ -2902,6 +3098,18 @@ Write-Output ("OK:" + $w + "x" + $ht)
               : { worker_write_mode: "autonomous_crud", safe_cmd_gate: false, allow_worker_shell: true };
           await callMcpPipe("set_runtime_config", settings);
           await this.refreshStatus();
+          break;
+        }
+        case "testDesktopNotification": {
+          const isVi = this._resolveReefyLang() === "vi";
+          this._sendOsDesktopNotification({
+            title: brand.BRAND.name,
+            body: isVi
+              ? "Thông báo máy tính đã sẵn sàng — Reef sẽ báo ở đây khi làm xong việc."
+              : "Desktop notifications ready — Reef will alert you here when tasks finish.",
+            kind: "done",
+            silent: this.notifySound === false,
+          });
           break;
         }
         case "testNotifySound": {
@@ -3040,7 +3248,11 @@ Write-Output ("OK:" + $w + "x" + $ht)
                     }
                   }
                   this._relayHarnessEventToReefy(notif.data);
-                  this.safePost(webview, { type: "reefEvent", data: notif.data });
+                  this.safePost(webview, {
+                    type: "reefEvent",
+                    sessionId: msg.sessionId || "",
+                    data: notif.data,
+                  });
                 }
               },
               undefined,
@@ -3087,13 +3299,21 @@ Write-Output ("OK:" + $w + "x" + $ht)
                 this._pushReefyUpdate({ state: "idle_stand" });
               }
             }, recentWorkBubble ? 1400 : 3800);
-            this.safePost(webview, { type: "runDone", result });
+            this.safePost(webview, { type: "runDone", sessionId: msg.sessionId || "", result });
             const isAskTurn = !!(
               result &&
               typeof result.final_text === "string" &&
               result.final_text.trim().startsWith("[ASK_USER]")
             );
-            this._notifyTaskComplete(isAskTurn ? "ask" : "done", isAskTurn ? "" : doneBubble);
+            let askDetail = "";
+            if (isAskTurn && result && typeof result.final_text === "string") {
+              askDetail = result.final_text
+                .replace(/^\[ASK_USER\]\s*/i, "")
+                .split(/\r?\n/)[0]
+                .trim()
+                .slice(0, 140);
+            }
+            this._notifyTaskComplete(isAskTurn ? "ask" : "done", isAskTurn ? askDetail : doneBubble);
             if (driverRun && !driverRun.done) {
               driverRun.done = true;
               driverRun.ok = true;
@@ -3148,7 +3368,7 @@ Write-Output ("OK:" + $w + "x" + $ht)
                 }, 3400);
               }
             }
-            this.safePost(webview, { type: "runError", error: e.message });
+            this.safePost(webview, { type: "runError", sessionId: msg.sessionId || "", error: e.message });
             if (driverRun && !driverRun.done) {
               driverRun.done = true;
               driverRun.ok = false;
@@ -3170,6 +3390,7 @@ Write-Output ("OK:" + $w + "x" + $ht)
           if (activeHandle && !activeHandle.forceStopTimer) {
             activeHandle.forceStopTimer = setTimeout(() => {
               if (this._activeRuns.get(sid) === activeHandle) {
+                recordUxDiag("ext", "force_stop_watchdog", { sessionId: sid.slice(0, 16) });
                 activeHandle.abort();
               }
             }, 1500);
@@ -3188,14 +3409,14 @@ Write-Output ("OK:" + $w + "x" + $ht)
                 }, 400);
               } else if (!activeHandle) {
                 // No active run tracked in extension — release webview UI cleanly
-                this.safePost(webview, { type: "runError", error: "Cancelled by user" });
+                this.safePost(webview, { type: "runError", sessionId: sid, error: "Cancelled by user" });
               }
             }
           } catch {
             if (activeHandle) {
               activeHandle.abort();
             } else {
-              this.safePost(webview, { type: "runError", error: "Cancelled by user" });
+              this.safePost(webview, { type: "runError", sessionId: sid, error: "Cancelled by user" });
             }
           }
           break;
@@ -3247,9 +3468,54 @@ Write-Output ("OK:" + $w + "x" + $ht)
           setTimeout(() => this.broadcastTelemetry(10), 600);
           break;
         }
-        case "resetSession":
-          await callMcpPipe("reset_session", { session_id: msg.sessionId });
+        case "resetSession": {
+          const rSid = String(msg.sessionId || "").trim();
+          const activeHandle = rSid ? this._activeRuns.get(rSid) : null;
+          if (activeHandle) {
+            try { activeHandle.abort(); } catch {}
+            callMcpPipe("cancel_job", { session_id: rSid }, null, 2500, activeHandle.pipeName).catch(() => {});
+          }
+          await callMcpPipe("reset_session", { session_id: rSid });
           break;
+        }
+        case "uxDiagEvent": {
+          recordUxDiag("webview", msg.kind || "event", msg.meta || {});
+          break;
+        }
+        case "copyUxDiagnostics": {
+          const webEvents = Array.isArray(msg.events) ? msg.events.slice(-100) : [];
+          let pkgVer = "1.5.5";
+          try {
+            pkgVer = require("./package.json").version || pkgVer;
+          } catch {}
+          const report = {
+            app: brand.BRAND.name,
+            version: pkgVer,
+            generatedAt: new Date().toISOString(),
+            platform: process.platform,
+            arch: process.arch,
+            emptyWindow: isEmptyWorkspaceWindow(),
+            theme: this.currentTheme ? this.currentTheme.id : "obsidian",
+            uiStyle: this.uiStyle || "standard",
+            activeModel: (this.cachedCaps && this.cachedCaps.active_model) || "",
+            activeEffort: (this.cachedCaps && this.cachedCaps.active_effort) || "default",
+            reefyConnected: !!(this.reefyBridge && this.reefyBridge.connectedCount > 0),
+            note: "Sanitized UX telemetry only (zero prompts, code, or API keys).",
+            extensionEvents: uxDiagRing.slice(-100),
+            webviewEvents: webEvents,
+          };
+          await vscode.env.clipboard.writeText(JSON.stringify(report, null, 2));
+          if (!msg.silent) {
+            vscode.window.showInformationMessage(
+              `${brand.BRAND.name}: Copied sanitized UX diagnostics (${report.extensionEvents.length + report.webviewEvents.length} events) to clipboard.`
+            );
+          }
+          this.safePost(webview, {
+            type: "uxDiagnosticsCopied",
+            count: report.extensionEvents.length + report.webviewEvents.length,
+          });
+          break;
+        }
         case "rollback": {
           if (msg.filePath) {
             if (Array.isArray(msg.backupIds) && msg.backupIds.length) {
@@ -3373,11 +3639,15 @@ Write-Output ("OK:" + $w + "x" + $ht)
               { workspace: ws, path: msg.path, params: msg.params || {} },
               (notif) => {
                 if (notif && notif.data) {
-                  this.safePost(webview, { type: "reefEvent", data: notif.data });
+                  this.safePost(webview, {
+                    type: "reefEvent",
+                    sessionId: msg.sessionId || "",
+                    data: notif.data,
+                  });
                 }
               }
             );
-            this.safePost(webview, { type: "runDone", result });
+            this.safePost(webview, { type: "runDone", sessionId: msg.sessionId || "", result });
             const isAskTurn = !!(
               result &&
               typeof result.final_text === "string" &&
@@ -3386,7 +3656,7 @@ Write-Output ("OK:" + $w + "x" + $ht)
             this._notifyTaskComplete(isAskTurn ? "ask" : "done", "");
             setTimeout(() => this.broadcastTelemetry(10), 600);
           } catch (e) {
-            this.safePost(webview, { type: "runError", error: e.message });
+            this.safePost(webview, { type: "runError", sessionId: msg.sessionId || "", error: e.message });
           }
           break;
         }
@@ -4214,6 +4484,9 @@ module.exports = {
   deactivate,
   ReefWorkbenchHost,
   readSystemConfigSync,
+  getWorkspaceRoot,
+  getNeutralScratchWorkspace,
+  isEmptyWorkspaceWindow,
   buildWorkbenchHtml,
   buildSettingsPanelHtml: settingsPanel.buildSettingsPanelHtml,
   buildArtifactPreviewHtml,

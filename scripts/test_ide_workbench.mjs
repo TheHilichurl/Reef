@@ -31,7 +31,7 @@ const brand = require(path.join(EXT_DIR, "brand.js"));
 const modelIcons = require(path.join(EXT_DIR, "model_icons.js"));
 const iconEngine = require(path.join(EXT_DIR, "icon_engine.js"));
 assert.equal(brand.BRAND.name, "Reef");
-assert.equal(brand.BRAND.version, "1.5.4", "Brand version must be 1.5.4");
+assert.equal(brand.BRAND.version, "1.5.5", "Brand version must be 1.5.5");
 // Verify Custom Background (WCAG auto Dark/Light surface ladder) & Pixel 2D Style
 const customDarkBg = brand.resolveTheme("obsidian", "#ff3b7f", "#0b1220", "standard");
 assert.equal(customDarkBg.bg, "#0b1220");
@@ -1095,4 +1095,88 @@ assert.ok(!elements.get("pane-chat").innerHTML.includes("Should not overwrite"),
 assert.ok(extSrc.includes('case "setActiveModel":') && extSrc.includes("active_model: payload.active_model"), "extension.js must persist active_model & active_effort to system.toml");
 assert.ok(wvSrc.includes("setActiveModelAndEffort(mid, curEff, true)") && wvSrc.includes("state.caps.active_model"), "webview.js must persist model clicks and restore caps.active_model on startup instead of dropping to models[0]");
 
-console.log("ALL REEF v1.5.4 WORKBENCH, THEME SYNC, PIPE ISOLATION, GLOBAL HISTORY, STICKY MODEL & AUTO-RESUME TESTS PASSED (100%)");
+// 27. v1.5.5 UX Hardening — All 9 UX Bugs + Native OS Desktop Notification + UX Diagnostics
+// P1-1: New Chat while busy cancels active run, clears Stop button, and drops late events from old sessionId
+elements.get("btnNewChat").click();
+posted.length = 0;
+elements.get("promptInput").value = "Long streaming task in session A";
+elements.get("btnSend").click();
+const sentA = posted.find((m) => m.type === "sendPrompt");
+assert.ok(sentA && sentA.sessionId, "sendPrompt must carry sessionId");
+const oldSid = sentA.sessionId;
+posted.length = 0;
+elements.get("btnNewChat").click();
+assert.ok(posted.some((m) => m.type === "cancelJob" && m.sessionId === oldSid), "P1-1: New Chat while busy MUST cancel active run");
+assert.equal(elements.get("btnStop").style.display, "none", "P1-1: Stop button must hide immediately after New Chat");
+// Late delta & runDone tagged with oldSid must be silently dropped and NEVER leak into the new session!
+dispatch({ type: "reefEvent", sessionId: oldSid, data: { event: "stream", delta: { type: "text_delta", text: "LEAKED_OLD_TOKEN" } } });
+dispatch({ type: "runDone", sessionId: oldSid, result: { final_text: "LEAKED_OLD_FINAL" } });
+assert.ok(!elements.get("pane-chat").innerHTML.includes("LEAKED_OLD_"), "P1-1: Late events from old sessionId MUST NOT leak into new chat");
+
+// P1-2: setModelEffort must be cleanly decoupled from setActiveModel
+assert.ok(extSrc.includes('case "setModelEffort":') && !extSrc.includes('case "setActiveModel":\n        case "setModelEffort":'), "P1-2: setModelEffort must not fall through into setActiveModel");
+
+// P1-3b: Multi-window ReefyWsBridge coexistence in reefy-bridges.json
+const { ReefyWsBridge: MultiWinBridge } = require(path.join(EXT_DIR, "reefy_ws_bridge.js"));
+const osMod = require("node:os");
+const tmpBridgeDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "reef-bridges-test-"));
+const legacyBridgePath = path.join(tmpBridgeDir, "reefy-bridge.json");
+const multiBridgesPath = path.join(tmpBridgeDir, "reefy-bridges.json");
+const brA = new MultiWinBridge({ bridgeFilePath: legacyBridgePath, workspacePath: "C:\\Work\\ProjAlpha", workspaceName: "ProjAlpha" });
+const brB = new MultiWinBridge({ bridgeFilePath: legacyBridgePath, workspacePath: "C:\\Work\\ProjBeta", workspaceName: "ProjBeta" });
+const [portA, portB] = await Promise.all([brA.start(), brB.start()]);
+assert.ok(portA > 0 && portB > 0 && portA !== portB, "P1-3b: Two windows must bind distinct ephemeral ports");
+const reg1 = JSON.parse(fs.readFileSync(multiBridgesPath, "utf8"));
+const vals1 = Object.values(reg1.entries || {});
+assert.equal(vals1.length, 2, "P1-3b: Both concurrent windows must coexist in reefy-bridges.json");
+assert.ok(vals1.some((e) => e.workspaceName === "ProjAlpha" && e.port === portA));
+assert.ok(vals1.some((e) => e.workspaceName === "ProjBeta" && e.port === portB));
+brA.dispose();
+const reg2 = JSON.parse(fs.readFileSync(multiBridgesPath, "utf8"));
+const vals2 = Object.values(reg2.entries || {});
+assert.equal(vals2.length, 1, "P1-3b: Closing Window A must remove only Window A and leave Window B alive");
+assert.equal(vals2[0].workspaceName, "ProjBeta");
+brB.dispose();
+try { fs.rmSync(tmpBridgeDir, { recursive: true, force: true }); } catch {}
+
+// P2-1: steering_applied while scrolled up must preserve user scrollTop and mark unread badge
+elements.get("btnNewChat").click();
+elements.get("promptInput").value = "Turn 1";
+elements.get("btnSend").click();
+dispatch({ type: "runDone", result: { final_text: "Long reply 1" } });
+elements.get("promptInput").value = "Turn 2 busy";
+elements.get("btnSend").click();
+elements.get("pane-chat").scrollHeight = 5000;
+elements.get("pane-chat").clientHeight = 600;
+elements.get("pane-chat").scrollTop = 900;
+dispatch({ type: "reefEvent", data: { event: "steering_applied", queue_item_id: "q_scroll", prompt: "Steer while reading" } });
+assert.equal(elements.get("pane-chat").scrollTop, 900, "P2-1: steering_applied MUST NOT yank scrollTop when user is reading above");
+assert.ok(elements.get("scrollBottomBtn").classList.contains("has-unread"), "P2-1: scrollBottomBtn must highlight unread state");
+dispatch({ type: "runDone", result: { final_text: "Turn 2 done" } });
+
+// P2-2: Retry button posts rewindSession with userTurnIndex & resendPayload (no duplicate user message)
+assert.ok(wvSrc.includes('type: "rewindSession"') && wvSrc.includes("resendPayload") && extSrc.includes("resendPayload: msg.resendPayload || null"), "P2-2: Retry must rewind session cleanly with resendPayload");
+
+// P2-3: Deleting currently active session resets chat cleanly
+dispatch({ type: "sessionLoaded", session: { session_id: "sess_del_me", title: "To Delete", messages: [{ role: "user", text: "Hi" }, { role: "assistant", text: "Will be deleted" }] } });
+assert.ok(elements.get("pane-chat").innerHTML.includes("Will be deleted"));
+dispatch({ type: "sessionDeleted", sessionId: "sess_del_me" });
+assert.ok(!elements.get("pane-chat").innerHTML.includes("Will be deleted"), "P2-3: Deleting active session must close and reset open chat");
+
+// P2-4: Empty window getWorkspaceRoot() falls back to neutral %APPDATA%\Reef\scratch, NEVER configRoot!
+const emptyWsRoot = ext.getWorkspaceRoot();
+assert.ok(emptyWsRoot.toLowerCase().endsWith(path.join("reef", "scratch")), `P2-4: Empty window must resolve to neutral Reef/scratch dir, got: ${emptyWsRoot}`);
+
+// P3-1: Cross-workspace banner renders when loaded session workspace differs from current workspace
+dispatch({ type: "status", online: true, caps: {}, workspacePath: "C:\\Projects\\CurrentRepo", workspaceName: "CurrentRepo", isEmptyWindow: false });
+dispatch({ type: "sessionLoaded", session: { session_id: "sess_cross", title: "Other Repo Chat", workspace_path: "C:\\Projects\\OtherRepo", workspace_name: "OtherRepo", messages: [{ role: "user", text: "Hi" }, { role: "assistant", text: "Hello" }] } });
+assert.equal(elements.get("wsContextBanner").style.display, "flex", "P3-1: Cross-workspace session must show #wsContextBanner");
+assert.ok(elements.get("wsContextBanner").innerHTML.includes("OtherRepo") && elements.get("wsContextBanner").innerHTML.includes("Open Folder"), "P3-1: Banner must display original workspace and Open Folder action");
+assert.ok(extSrc.includes('case "openWorkspaceFolder":'), "P3-1: extension.js must handle openWorkspaceFolder command");
+
+// P3-2 + Diagnostics + Native OS Desktop Notifications
+assert.ok(spSrc.includes('$("setBudget").addEventListener("change"') && spSrc.includes('$("setAllowShell").addEventListener("change"') && spSrc.includes('$("setSttLang").addEventListener("change"'), "P3-2: Settings General controls must auto-save on change");
+assert.ok(spSrc.includes('id="btnCopyUxDiag"') && wvSrc.includes('"/bugreport"') && extSrc.includes('case "copyUxDiagnostics":'), "UX Diagnostics button and /bugreport command must be wired");
+assert.ok(spSrc.includes('id="btnTestDesktopNotify"') && extSrc.includes("_sendOsDesktopNotification") && !extSrc.slice(extSrc.indexOf("_notifyTaskComplete("), extSrc.indexOf("async refreshStatus(")).includes("showInformationMessage"), "Task completion notifications must use native Windows OS desktop toast, NEVER in-IDE showInformationMessage");
+
+console.log("ALL REEF v1.5.5 WORKBENCH, UX HARDENING (9/9 BUGS), MULTI-WINDOW, DIAGNOSTICS & NATIVE OS NOTIFICATION TESTS PASSED (100%)");

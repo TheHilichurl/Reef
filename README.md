@@ -1,10 +1,10 @@
-# Reef IDE (`v1.5.4`)
+# Reef IDE (`v1.5.5`)
 
 Reef is a standalone Windows x64 desktop IDE with a local Rust AI agent daemon (`reef.exe`) and a built-in workbench extension. It runs independently of any system VS Code installation, stores API keys encrypted per-user with Windows DPAPI, and connects to Anthropic, OpenAI-compatible, or Gemini API endpoints that you supply.
 
 ## Download (Windows 10/11 x64 — 1-Click Installer)
 
-- **[Download Reef-Setup-1.5.4-x64.exe (Windows x64 Installer)](https://github.com/TheHilichurl/Reef/releases/latest/download/Reef-Setup-1.5.4-x64.exe)**
+- **[Download Reef-Setup-1.5.5-x64.exe (Windows x64 Installer)](https://github.com/TheHilichurl/Reef/releases/latest/download/Reef-Setup-1.5.5-x64.exe)**
 - [All Releases & Release Notes](https://github.com/TheHilichurl/Reef/releases/latest)
 
 **What the installer includes:**
@@ -14,7 +14,7 @@ Reef is a standalone Windows x64 desktop IDE with a local Rust AI agent daemon (
 - Offline speech-to-text (`Whisper-Small` INT8 ONNX models for `ReefSTT 2.0`).
 - Desktop shortcut, Start Menu shortcut, Windows Explorer **"Open with Reef"** context menu, and standard Windows Uninstaller.
 
-Double-click `Reef-Setup-1.5.4-x64.exe`, click **Install**, and Reef IDE launches automatically when finished. On an existing installation, running a newer installer automatically closes Reef, upgrades in-place while preserving your settings, MCP servers, and DPAPI API keys, and reopens the updated app. On first launch, open **Reef Settings -> API Keys** and add your own API key.
+Double-click `Reef-Setup-1.5.5-x64.exe`, click **Install**, and Reef IDE launches automatically when finished. On an existing installation, running a newer installer automatically closes Reef, upgrades in-place while preserving your settings, MCP servers, and DPAPI API keys, and reopens the updated app. On first launch, open **Reef Settings -> API Keys** and add your own API key.
 
 > Note on Windows SmartScreen: Release binaries are currently unsigned. On first run on a new PC, Windows SmartScreen may show a warning; click **More info -> Run anyway** if you choose to run the prebuilt binary, or build from source below.
 
@@ -93,8 +93,9 @@ powershell -ExecutionPolicy Bypass -File scripts\install_ide_runtime.ps1
 # 3. (Optional) Download offline Whisper-Small INT8 ONNX models into STT/models/whisper-small/
 powershell -ExecutionPolicy Bypass -File scripts\install_stt_models.ps1
 
-# 4. Run full Rust + extension test suite
+# 4. Run full Rust + extension test suite & automated UX Matrix (0 API cost)
 powershell -ExecutionPolicy Bypass -File scripts\verify_workspace.ps1
+node scripts\qa_ux_matrix.mjs --skip-rust
 
 # 5. Build release binaries (target/release/reef.exe & target/release/reef-ide.exe)
 cargo build --release -p desktop-app
@@ -106,8 +107,8 @@ cargo build --release -p desktop-app
 ### Build Installer / Portable Package
 
 ```powershell
-# Build both dist/Reef-1.5.4-win64.zip and 1-click dist/Reef-Setup-1.5.4-x64.exe
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 1.5.4 -BuildInstaller
+# Build both dist/Reef-1.5.5-win64.zip and 1-click dist/Reef-Setup-1.5.5-x64.exe
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 1.5.5 -BuildInstaller
 ```
 
 ## Security & Privacy

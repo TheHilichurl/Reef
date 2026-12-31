@@ -2,7 +2,7 @@
   "name": "reef-workbench",
   "displayName": "Reef AI Workbench",
   "description": "Built-in 3-pane AI Agent Workbench for Reef (multi-provider APIs, local tools, Zero-Token Code Index, External MCP Turbo Bridge, Interactive Hunk Review, ReefOCR, ReefSTT 2.0, Reefy Mascot & Live RGB Coral Icon Engine).",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "publisher": "reef",
   "engines": {
     "vscode": "^1.80.0"

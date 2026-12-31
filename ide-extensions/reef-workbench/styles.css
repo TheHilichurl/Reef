@@ -1205,6 +1205,21 @@ select:focus, input:focus, textarea:focus { border-color: var(--accent); }
   background: var(--subcard);
   transform: translateY(1px);
 }
+.scroll-bottom-btn.has-unread {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent), 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+.scroll-bottom-btn.has-unread::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 1.5px solid var(--bg);
+}
 
 /* W-13 / U-13: Frameless Clickable File-Change Row (zero raw creation code dump) */
 .file-change-step {
@@ -2757,6 +2772,37 @@ input[type="color"] {
   flex-direction: column;
   gap: 6px;
 }
+.ws-context-banner {
+  display: none;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 12px 0 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--card) 90%, var(--accent) 10%);
+  border: 1px solid var(--border-hi);
+  color: var(--text);
+  font-size: 12px;
+}
+.ws-ctx-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-ctx-text strong {
+  color: var(--text-bright);
+  font-weight: 600;
+}
+.ws-ctx-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 #schedBannerHost:not(:empty) {
   padding: 8px 12px 2px 12px;
 }
@@ -2929,6 +2975,7 @@ html[data-ui-style="pixel"] .ctx-hover-card,
 html[data-ui-style="pixel"] .lightbox-inner,
 html[data-ui-style="pixel"] .active-ctx-bar,
 html[data-ui-style="pixel"] .queue-bar,
+html[data-ui-style="pixel"] .ws-context-banner,
 html[data-ui-style="pixel"] .sched-wake-banner,
 html[data-ui-style="pixel"] .reefy-fallback-bubble {
   border-radius: 0 !important;

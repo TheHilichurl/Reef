@@ -1,8 +1,8 @@
 ; Reef IDE 1-Click Windows x64 Standalone Installer & Seamless In-Place Upgrader (Inno Setup 6)
-; Compiles via: scripts\package_release.ps1 -Version 1.5.4 -BuildInstaller
+; Compiles via: scripts\package_release.ps1 -Version 1.5.5 -BuildInstaller
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.4"
+  #define MyAppVersion "1.5.5"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\Reef-stage"
@@ -65,10 +65,14 @@ Source: "{#StageDir}\ide-runtime\data\reef-app.ico"; DestDir: "{app}\ide-runtime
 Source: "{#StageDir}\ide-runtime\data\reef-app.png"; DestDir: "{app}\ide-runtime\data"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{autoprograms}\Reef IDE"; Filename: "{app}\Reef.exe"; IconFilename: "{app}\assets\reef-icon.ico"; Comment: "Launch Reef IDE"
+Name: "{autoprograms}\Reef IDE"; Filename: "{app}\Reef.exe"; IconFilename: "{app}\assets\reef-icon.ico"; AppUserModelID: "Reef.IDE"; Comment: "Launch Reef IDE"
 Name: "{autodesktop}\Reef IDE"; Filename: "{app}\Reef.exe"; IconFilename: "{app}\assets\reef-icon.ico"; Comment: "Launch Reef IDE"
 
 [Registry]
+; Native Windows 10/11 Desktop Toast Notification identity (HKCU — no admin required)
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Reef.IDE"; ValueType: string; ValueName: "DisplayName"; ValueData: "Reef"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Reef.IDE"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\assets\reef-icon.png"; Flags: uninsdeletekey
+
 ; Windows Explorer right-click "Open with Reef" on folders and directory backgrounds (HKCU — no admin required)
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenWithReef"; ValueType: string; ValueName: ""; ValueData: "Open with Reef"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\OpenWithReef"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\Reef.exe"",0"

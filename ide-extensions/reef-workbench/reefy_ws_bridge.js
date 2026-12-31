@@ -41,9 +41,26 @@ function encodeWsControlFrame(opcode, payloadBuf = Buffer.alloc(0)) {
   return Buffer.concat([header, payloadBuf.subarray(0, len)]);
 }
 
+function isPidAlive(pid) {
+  const n = Number(pid || 0);
+  if (!n || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === "EPERM");
+  }
+}
+
 class ReefyWsBridge {
   constructor(opts = {}) {
     this.bridgeFilePath = opts.bridgeFilePath || "";
+    this.bridgesRegistryPath =
+      opts.bridgesRegistryPath ||
+      (this.bridgeFilePath ? path.join(path.dirname(this.bridgeFilePath), "reefy-bridges.json") : "");
+    this.windowId = opts.windowId || `win_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+    this.workspacePath = String(opts.workspacePath || "");
+    this.workspaceName = String(opts.workspaceName || "");
     this.onMessage = typeof opts.onMessage === "function" ? opts.onMessage : () => {};
     this.onClientCountChange =
       typeof opts.onClientCountChange === "function" ? opts.onClientCountChange : () => {};
@@ -107,15 +124,80 @@ class ReefyWsBridge {
     });
   }
 
+  updateWorkspace(workspacePath, workspaceName) {
+    this.workspacePath = String(workspacePath || "");
+    this.workspaceName = String(workspaceName || "");
+    if (this.port && !this._closed) {
+      this._writeBridgeFile();
+    }
+  }
+
   _writeBridgeFile() {
     if (!this.bridgeFilePath || !this.port) return;
+    const now = Date.now();
+    const myEntry = {
+      windowId: this.windowId,
+      port: this.port,
+      token: this.token,
+      pid: process.pid,
+      workspacePath: this.workspacePath,
+      workspaceName: this.workspaceName,
+      ts: now,
+    };
     try {
       fs.mkdirSync(path.dirname(this.bridgeFilePath), { recursive: true });
-      fs.writeFileSync(
-        this.bridgeFilePath,
-        JSON.stringify({ port: this.port, token: this.token, pid: process.pid, ts: Date.now() }),
-        "utf8"
-      );
+      // 1. Update multi-window registry atomically & prune dead PIDs / stale entries
+      if (this.bridgesRegistryPath) {
+        let entries = {};
+        try {
+          if (fs.existsSync(this.bridgesRegistryPath)) {
+            const parsed = JSON.parse(fs.readFileSync(this.bridgesRegistryPath, "utf8"));
+            if (parsed && parsed.entries && typeof parsed.entries === "object") {
+              for (const [k, v] of Object.entries(parsed.entries)) {
+                if (!v || !(Number(v.port) > 0) || !v.token) continue;
+                if (v.ts && now - Number(v.ts) > 12 * 3600 * 1000) continue;
+                if (v.pid && !isPidAlive(v.pid)) continue;
+                entries[k] = v;
+              }
+            }
+          }
+        } catch {}
+        entries[this.windowId] = myEntry;
+        const tmp = `${this.bridgesRegistryPath}.${process.pid}.${now}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ entries, updatedAt: now }, null, 2), "utf8");
+        try {
+          fs.renameSync(tmp, this.bridgesRegistryPath);
+        } catch {
+          fs.writeFileSync(this.bridgesRegistryPath, JSON.stringify({ entries, updatedAt: now }, null, 2), "utf8");
+          try { fs.unlinkSync(tmp); } catch {}
+        }
+      }
+      // 2. Keep legacy single-window fallback file updated
+      fs.writeFileSync(this.bridgeFilePath, JSON.stringify(myEntry), "utf8");
+    } catch {}
+  }
+
+  _removeFromRegistry() {
+    if (!this.bridgesRegistryPath) return;
+    try {
+      if (!fs.existsSync(this.bridgesRegistryPath)) return;
+      const now = Date.now();
+      const parsed = JSON.parse(fs.readFileSync(this.bridgesRegistryPath, "utf8"));
+      const entries = parsed && parsed.entries && typeof parsed.entries === "object" ? { ...parsed.entries } : {};
+      delete entries[this.windowId];
+      for (const [k, v] of Object.entries(entries)) {
+        if (!v || (v.pid && !isPidAlive(v.pid)) || (v.ts && now - Number(v.ts) > 12 * 3600 * 1000)) {
+          delete entries[k];
+        }
+      }
+      const tmp = `${this.bridgesRegistryPath}.${process.pid}.${now}.rm.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ entries, updatedAt: now }, null, 2), "utf8");
+      try {
+        fs.renameSync(tmp, this.bridgesRegistryPath);
+      } catch {
+        fs.writeFileSync(this.bridgesRegistryPath, JSON.stringify({ entries, updatedAt: now }, null, 2), "utf8");
+        try { fs.unlinkSync(tmp); } catch {}
+      }
     } catch {}
   }
 
@@ -195,6 +277,7 @@ class ReefyWsBridge {
 
   dispose() {
     this._closed = true;
+    this._removeFromRegistry();
     for (const sock of Array.from(this.clients)) {
       try { sock.destroy(); } catch {}
     }

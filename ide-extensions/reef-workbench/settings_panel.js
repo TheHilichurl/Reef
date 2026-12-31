@@ -879,11 +879,12 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Task Completion Notification</div>
-                <div class="sr-desc">Notify when the agent finishes or needs your input.</div>
+                <div class="sr-title">Desktop Completion Notification</div>
+                <div class="sr-desc">Show a native Windows desktop notification when the agent finishes or needs your input.</div>
               </div>
-              <div class="sr-right">
-                <label class="switch" data-tip="Toggle completion notifications">
+              <div class="sr-right" style="gap:10px">
+                <button type="button" class="btn sm" id="btnTestDesktopNotify" data-tip="Send a test Windows desktop notification">Test Notification</button>
+                <label class="switch" data-tip="Toggle native desktop notifications">
                   <input type="checkbox" id="setNotifyOnComplete" checked />
                   <span class="slider"></span>
                 </label>
@@ -909,6 +910,15 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
               </div>
               <div class="sr-right">
                 <button class="btn sm" id="btnGenProbeCache" data-tip="Check prompt-cache hit rate">Probe Cache</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="sr-left">
+                <div class="sr-title">UX Diagnostics</div>
+                <div class="sr-desc">Copy sanitized UI event log to clipboard (zero prompts, code, or API keys).</div>
+              </div>
+              <div class="sr-right">
+                <button type="button" class="btn sm" id="btnCopyUxDiag" data-tip="Copy sanitized local UX diagnostics JSON">Copy Diagnostics</button>
               </div>
             </div>
           </div>
@@ -2378,11 +2388,60 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
           showToast(on ? "Completion sound enabled" : "Completion sound muted");
         });
       }
+      if ($("btnTestDesktopNotify")) {
+        $("btnTestDesktopNotify").addEventListener("click", () => {
+          vscode.postMessage({ type: "testDesktopNotification" });
+          showToast("Sent Windows desktop notification");
+        });
+      }
       if ($("btnTestNotifySound")) {
         $("btnTestNotifySound").addEventListener("click", () => {
           const played = playSettingsPreviewChime();
           vscode.postMessage({ type: "testNotifySound", fallbackOnly: played });
           showToast("Played completion sound preview");
+        });
+      }
+      if ($("setBudget")) {
+        $("setBudget").addEventListener("change", () => {
+          const raw = Number($("setBudget").value);
+          const budget = Number.isFinite(raw) && raw >= 0 ? raw : 5.0;
+          $("setBudget").value = String(budget);
+          vscode.postMessage({ type: "saveSettings", silent: true, settings: { daily_budget_usd: budget } });
+          showToast(budget === 0 ? "Daily budget limit disabled (saved)" : "Daily budget saved ($" + budget.toFixed(2) + ")");
+        });
+      }
+      if ($("setAllowShell")) {
+        $("setAllowShell").addEventListener("change", () => {
+          const on = $("setAllowShell").checked;
+          vscode.postMessage({ type: "saveSettings", silent: true, settings: { allow_worker_shell: on } });
+          showToast(on ? "Shell & Windows PC control enabled (saved)" : "Shell & Windows PC control disabled (saved)");
+        });
+      }
+      if ($("setSttLang")) {
+        $("setSttLang").addEventListener("change", () => {
+          const lang = $("setSttLang").value || "auto";
+          vscode.postMessage({ type: "saveSettings", silent: true, settings: { stt_language: lang } });
+          showToast("Voice input language saved (" + lang + ")");
+        });
+      }
+      if ($("setCustomRules")) {
+        let lastSavedRules = null;
+        $("setCustomRules").addEventListener("focus", () => {
+          if (lastSavedRules === null) lastSavedRules = $("setCustomRules").value || "";
+        });
+        $("setCustomRules").addEventListener("blur", () => {
+          const cur = $("setCustomRules").value || "";
+          if (lastSavedRules !== null && cur !== lastSavedRules) {
+            lastSavedRules = cur;
+            vscode.postMessage({ type: "saveCustomRules", content: cur });
+            showToast("Custom agent rules saved");
+          }
+        });
+      }
+      if ($("btnCopyUxDiag")) {
+        $("btnCopyUxDiag").addEventListener("click", () => {
+          vscode.postMessage({ type: "copyUxDiagnostics", silent: true, events: [] });
+          showToast("Copied sanitized UX diagnostics to clipboard");
         });
       }
       $("btnSaveGeneral").addEventListener("click", () => {

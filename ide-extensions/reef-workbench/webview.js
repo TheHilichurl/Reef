@@ -236,17 +236,55 @@
     mentionActive: false,
     editingUserIdx: -1,
     renamingSessionId: "",
+    currentWorkspacePath: "",
+    currentWorkspaceName: "",
+    isEmptyWindow: false,
+    sessionWorkspace: null,
+    wsBannerDismissed: false,
+    unreadWhileScrolled: false,
     _driverWorkspace: "",
     _driverPipeName: "",
     _driverExtra: null,
     _consoleErrors: [],
+    _uxDiag: [],
   };
+
+  function recordWebviewDiag(kind, meta = {}) {
+    try {
+      const safe = {};
+      if (meta && typeof meta === "object") {
+        for (const [k, v] of Object.entries(meta)) {
+          if (typeof v === "number" || typeof v === "boolean") safe[k] = v;
+          else if (typeof v === "string") safe[k] = v.slice(0, 120);
+        }
+      }
+      state._uxDiag.push({ ts: new Date().toISOString(), kind: String(kind || "event").slice(0, 48), meta: safe });
+      if (state._uxDiag.length > 200) state._uxDiag.splice(0, state._uxDiag.length - 200);
+    } catch {}
+  }
+
+  function copyUxDiagnosticsNow() {
+    vscode.postMessage({
+      type: "copyUxDiagnostics",
+      events: state._uxDiag.slice(-100),
+    });
+  }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("error", (ev) => {
       try {
-        state._consoleErrors.push(String((ev && ev.message) || ev || "error"));
+        const em = String((ev && ev.message) || ev || "error");
+        state._consoleErrors.push(em);
         if (state._consoleErrors.length > 40) state._consoleErrors.shift();
+        recordWebviewDiag("window_error", { message: em.slice(0, 120) });
+      } catch {}
+    });
+    window.addEventListener("unhandledrejection", (ev) => {
+      try {
+        const rm = String((ev && ev.reason && (ev.reason.message || ev.reason)) || "rejection");
+        state._consoleErrors.push(rm);
+        if (state._consoleErrors.length > 40) state._consoleErrors.shift();
+        recordWebviewDiag("unhandled_rejection", { message: rm.slice(0, 120) });
       } catch {}
     });
   }
@@ -265,6 +303,7 @@
     { cmd: "/recipe", desc: "Open YAML Automation Recipes tab" },
     { cmd: "/schedule", desc: "Open Cron & File-Watcher Scheduler tab" },
     { cmd: "/undo", desc: "Rollback latest file edits from backup" },
+    { cmd: "/bugreport", desc: "Copy sanitized UX diagnostics log to clipboard" },
     { cmd: "/clear", desc: "Start a fresh conversation session" },
   ];
 
@@ -1048,12 +1087,70 @@
     window.ReefCompanionBridge = companionBridgeApi;
   }
 
+  function isNearBottom(pane, threshold = 140) {
+    if (!pane) return true;
+    const dist = pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+    return dist <= threshold;
+  }
+
+  function normWsPath(p) {
+    return String(p || "")
+      .trim()
+      .replace(/^\\\\\?\\/, "")
+      .replace(/[\\/]+/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+  }
+
+  function renderWsContextBanner() {
+    const el = $("wsContextBanner");
+    if (!el) return;
+    const sw = state.sessionWorkspace;
+    if (!sw || !sw.path || state.wsBannerDismissed) {
+      el.style.display = "none";
+      el.innerHTML = "";
+      return;
+    }
+    const curNorm = normWsPath(state.currentWorkspacePath);
+    const origNorm = normWsPath(sw.path);
+    if (!origNorm || (curNorm && curNorm === origNorm)) {
+      el.style.display = "none";
+      el.innerHTML = "";
+      return;
+    }
+    const origLabel = sw.name || sw.path.split(/[\\/]/).filter(Boolean).pop() || sw.path;
+    const curLabel = state.currentWorkspaceName || (state.isEmptyWindow ? "Empty Window" : "Current Window");
+    el.style.display = "flex";
+    el.innerHTML = `<span class="ws-ctx-text" title="${esc(sw.path)}">Conversation from <strong>${esc(origLabel)}</strong> · Current: <strong>${esc(curLabel)}</strong></span>
+      <div class="ws-ctx-actions">
+        <button type="button" class="btn sm ws-open-folder-btn" data-path="${esc(sw.path)}">Open Folder</button>
+        <button type="button" class="icon-btn xs ws-banner-dismiss" title="Dismiss" aria-label="Dismiss">&times;</button>
+      </div>`;
+    if (typeof el.querySelector === "function") {
+      const openBtn = el.querySelector(".ws-open-folder-btn");
+      if (openBtn) {
+        openBtn.addEventListener("click", () => {
+          vscode.postMessage({ type: "openWorkspaceFolder", path: sw.path });
+        });
+      }
+      const disBtn = el.querySelector(".ws-banner-dismiss");
+      if (disBtn) {
+        disBtn.addEventListener("click", () => {
+          state.wsBannerDismissed = true;
+          renderWsContextBanner();
+        });
+      }
+    }
+  }
+
   function updateScrollBottomBtn() {
     const btn = $("scrollBottomBtn");
     const pane = $("pane-chat");
     if (!btn || !pane) return;
     const dist = pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+    if (dist <= 140) state.unreadWhileScrolled = false;
     btn.classList.toggle("show", dist > 140);
+    btn.classList.toggle("has-unread", dist > 140 && !!state.unreadWhileScrolled);
   }
 
   function advanceRevealLen(fullStr, curLen) {
@@ -2076,8 +2173,12 @@
       el.addEventListener("click", (e) => {
         const tgt = e.target;
         if (tgt && tgt.closest && (tgt.closest(".hd-row-actions") || tgt.closest(".hd-rename-input"))) return;
+        const targetSid = el.dataset.sid;
         closeHistoryDrawer();
-        vscode.postMessage({ type: "loadSession", sessionId: el.dataset.sid });
+        if (state.busy || state.currentAssistant) {
+          cancelTransientRunUi();
+        }
+        vscode.postMessage({ type: "loadSession", sessionId: targetSid });
       });
     });
     drawer.querySelectorAll(".pin-sess").forEach((b) => {
@@ -2134,7 +2235,11 @@
     drawer.querySelectorAll(".del-sess").forEach((b) => {
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        vscode.postMessage({ type: "deleteSession", sessionId: b.dataset.sid });
+        const delSid = b.dataset.sid;
+        vscode.postMessage({ type: "deleteSession", sessionId: delSid });
+        if (delSid && delSid === state.sessionId) {
+          startNewChat({ skipResetRpc: true });
+        }
       });
     });
   }
@@ -2865,10 +2970,35 @@
     );
     scopeEl.querySelectorAll(".retry-msg-btn").forEach((b) =>
       b.addEventListener("click", () => {
+        if (state.busy) return;
         const idx = Number(b.dataset.idx);
         for (let j = idx - 1; j >= 0; j--) {
           if (state.messages[j] && state.messages[j].role === "user") {
-            sendPrompt(state.messages[j].promptText || state.messages[j].text);
+            const uMsg = state.messages[j];
+            let myUserTurnIdx = 0;
+            for (let k = 0; k < j; k++) {
+              if (state.messages[k] && state.messages[k].role === "user") myUserTurnIdx++;
+            }
+            const promptText = String(uMsg.promptText || uMsg.text || "");
+            const files = Array.isArray(uMsg.files) ? uMsg.files.slice() : [];
+            const images = Array.isArray(uMsg.images) ? uMsg.images.slice() : [];
+            const resendPayload = {
+              text: promptText,
+              files,
+              images,
+              readFiles: files.map((f) => f && f.relPath).filter(Boolean),
+            };
+            state.messages = state.messages.slice(0, j);
+            state.editingUserIdx = -1;
+            renderChat();
+            vscode.postMessage({
+              type: "rewindSession",
+              sessionId: state.sessionId,
+              userTurnIndex: myUserTurnIdx,
+              revertBackupIds: [],
+              resendPrompt: promptText,
+              resendPayload,
+            });
             break;
           }
         }
@@ -3463,10 +3593,42 @@
     openSettingsTab("keys");
   }
 
-  function startNewChat() {
-    vscode.postMessage({ type: "resetSession", sessionId: state.sessionId });
-    state.sessionId = "sess_" + Date.now().toString(36);
+  function cancelTransientRunUi() {
+    const oldSid = state.sessionId;
+    if (state.busy || state.currentAssistant) {
+      recordWebviewDiag("cancel_transient_run", { sessionId: String(oldSid || "").slice(0, 16) });
+      vscode.postMessage({ type: "cancelJob", sessionId: oldSid, force: true });
+    }
+    state.busy = false;
+    state.stopping = false;
+    state.currentAssistant = null;
+    state.editingUserIdx = -1;
+    if (state.streamRenderTimer) {
+      clearTimeout(state.streamRenderTimer);
+      state.streamRenderTimer = null;
+    }
+    if (state.revealRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(state.revealRafId);
+      state.revealRafId = null;
+    }
+    stopLiveTick();
+    syncBusyButtons();
+    setCompanionSemanticState("idle_stand", "", false);
+  }
+
+  function startNewChat(opts) {
+    const prevSid = state.sessionId;
+    if (state.busy || state.currentAssistant) {
+      cancelTransientRunUi();
+    }
+    if (!(opts && opts.skipResetRpc)) {
+      vscode.postMessage({ type: "resetSession", sessionId: prevSid });
+    }
+    state.sessionId = "sess_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 5);
     state.sessionTitle = "New conversation";
+    state.sessionWorkspace = null;
+    state.wsBannerDismissed = false;
+    state.unreadWhileScrolled = false;
     state.messages = [];
     state.planSteps = [];
     state.filesChanged = [];
@@ -3477,13 +3639,14 @@
     state.queuedPrompts = [];
     state.lastKnownScrollTop = 0;
     renderQueueBar();
+    renderWsContextBanner();
     setTab("chat");
     renderPlan();
     renderChat();
     renderHud();
   }
 
-  function sendPrompt(rawArg) {
+  function sendPrompt(rawArg, sendOpts) {
     const isQueuedObj = rawArg && typeof rawArg === "object" && !Array.isArray(rawArg);
     const rawTrim = isQueuedObj
       ? String(rawArg.text || "").trim()
@@ -3537,6 +3700,7 @@
     closeHistoryDrawer();
 
     if (text === "/compact") { vscode.postMessage({ type: "compactSession", sessionId: state.sessionId }); return; }
+    if (text === "/bugreport") { copyUxDiagnosticsNow(); return; }
     if (text === "/clear") { startNewChat(); return; }
     if (text === "/theme") { openThemeModal(); return; }
     if (text === "/plan") { setMode("plan"); return; }
@@ -3646,9 +3810,14 @@
     setCompanionSemanticState("thinking_1", "Thinking", false);
     startLiveTick();
     syncBusyButtons();
+    const preserveScroll = !!(sendOpts && sendOpts.preserveScrollIfReading);
+    const shouldScrollBottom = !preserveScroll || isNearBottom($("pane-chat"));
+    if (!shouldScrollBottom) {
+      state.unreadWhileScrolled = true;
+    }
     renderQueueBar();
     renderHud();
-    renderChat({ scrollToBottom: true });
+    renderChat({ scrollToBottom: shouldScrollBottom });
 
     const actEd = !state.activeCtxDismissed && state.activeEditor && state.activeEditor.file ? state.activeEditor : null;
     const isOrch = state.activeModelId === ORCHESTRATOR_ID;
@@ -3853,6 +4022,7 @@
     $("scrollBottomBtn").addEventListener("click", () => {
       const pane = $("pane-chat");
       if (!pane) return;
+      state.unreadWhileScrolled = false;
       if (typeof pane.scrollTo === "function") {
         pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
       } else {
@@ -4393,6 +4563,10 @@
       case "status":
         state.online = !!msg.online;
         state.caps = msg.caps || null;
+        if (typeof msg.workspacePath === "string") state.currentWorkspacePath = msg.workspacePath;
+        if (typeof msg.workspaceName === "string") state.currentWorkspaceName = msg.workspaceName;
+        if (msg.isEmptyWindow !== undefined) state.isEmptyWindow = !!msg.isEmptyWindow;
+        renderWsContextBanner();
         if (state.caps) {
           state.cacheMode = state.caps.cache_mode || "auto";
           state.compactionCeiling = state.caps.compaction_ceiling || 500000;
@@ -4548,10 +4722,22 @@
         renderMentionPopup();
         break;
       case "sessionRewound":
-        if (msg.resendPrompt) {
+        if (
+          msg.resendPayload &&
+          (msg.resendPayload.text ||
+            (msg.resendPayload.files && msg.resendPayload.files.length) ||
+            (msg.resendPayload.images && msg.resendPayload.images.length))
+        ) {
+          sendPrompt(msg.resendPayload);
+        } else if (msg.resendPrompt) {
           sendPrompt(msg.resendPrompt);
         } else {
           renderChat();
+        }
+        break;
+      case "sessionDeleted":
+        if (msg.sessionId && msg.sessionId === state.sessionId) {
+          startNewChat({ skipResetRpc: true });
         }
         break;
       case "sessionsList":
@@ -4571,9 +4757,26 @@
         if (msg.autoResumed && (state.busy || state.currentAssistant || state.messages.length > 0)) {
           break;
         }
+        if (state.busy || state.currentAssistant) {
+          cancelTransientRunUi();
+        } else {
+          state.busy = false;
+          state.stopping = false;
+          state.currentAssistant = null;
+          state.editingUserIdx = -1;
+          syncBusyButtons();
+        }
+        state.queuedPrompts = [];
+        state.unreadWhileScrolled = false;
+        renderQueueBar();
         const s = msg.session || {};
         state.sessionId = s.session_id || state.sessionId;
         state.sessionTitle = s.title || state.sessionId;
+        state.sessionWorkspace = s.workspace_path
+          ? { path: String(s.workspace_path), name: String(s.workspace_name || "") }
+          : null;
+        state.wsBannerDismissed = false;
+        renderWsContextBanner();
         state.messages = (s.messages || []).map((m) => {
           const rawSegs = Array.isArray(m.segments) ? m.segments : [];
           const normSegs = rawSegs.map((seg) => {
@@ -4709,6 +4912,7 @@
             b.innerHTML = `<span class="sched-wake-text">Scheduled task triggered: <strong>${esc(d.name || d.schedule_id)}</strong></span><div class="sched-wake-actions"><button type="button" class="btn sm primary sched-open">Open</button><button type="button" class="icon-btn xs sched-dismiss" title="Dismiss">&times;</button></div>`;
             const btn = b.querySelector(".sched-open");
             if (btn) btn.addEventListener("click", () => {
+              if (state.busy || state.currentAssistant) cancelTransientRunUi();
               vscode.postMessage({ type: "loadSession", sessionId: d.session_id });
               b.remove();
             });
@@ -4717,6 +4921,10 @@
             if (host.prepend) host.prepend(b);
           }
           vscode.postMessage({ type: "listSessions" });
+          break;
+        }
+        if (msg.sessionId && msg.sessionId !== state.sessionId) {
+          recordWebviewDiag("stale_session_drop", { type: "reefEvent", ev: String(d.event || "") });
           break;
         }
         if (!state.currentAssistant) break;
@@ -4877,7 +5085,9 @@
               text: String(d.prompt || "").trim(),
             });
             state.currentAssistant.liveFocus = "Handling follow-up...";
-            renderChat({ scrollToBottom: true });
+            const nearBot = isNearBottom($("pane-chat"));
+            if (!nearBot) state.unreadWhileScrolled = true;
+            renderChat({ scrollToBottom: nearBot });
           }
         } else if (d.event === "compacted") {
           // Update context ring silently without writing compaction notices into the chat channel
@@ -4908,6 +5118,10 @@
         break;
       }
       case "runDone": {
+        if (msg.sessionId && msg.sessionId !== state.sessionId) {
+          recordWebviewDiag("stale_session_drop", { type: "runDone" });
+          break;
+        }
         state.busy = false;
         state.stopping = false;
         stopLiveTick();
@@ -4987,11 +5201,15 @@
         if (state.queuedPrompts.length && !hasOpenAsk) {
           const nextQ = state.queuedPrompts.shift();
           renderQueueBar();
-          if (nextQ) setTimeout(() => sendPrompt(nextQ), 80);
+          if (nextQ) setTimeout(() => sendPrompt(nextQ, { preserveScrollIfReading: true }), 80);
         }
         break;
       }
       case "runError": {
+        if (msg.sessionId && msg.sessionId !== state.sessionId) {
+          recordWebviewDiag("stale_session_drop", { type: "runError" });
+          break;
+        }
         state.busy = false;
         state.stopping = false;
         stopLiveTick();

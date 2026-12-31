@@ -1610,11 +1610,12 @@ pub async fn dispatch_tool_with_cancel(
                 .await
                 .insert(session_id.clone(), Arc::clone(&steer_queue));
 
+            let root_job_id = format!("job_{}", ulid::Ulid::new());
             let forwarder = if let Some(tx) = notify_tx {
                 let mut rx = engine.subscribe();
                 let sid = session_id.clone();
+                let expected_job_id = root_job_id.clone();
                 Some(tokio::spawn(async move {
-                    let mut root_job_id: Option<String> = None;
                     while let Ok(ev) = rx.recv().await {
                         let ev_job_id = match &ev {
                             agent_engine::AgentEvent::JobStarted { job_id, .. }
@@ -1636,15 +1637,10 @@ pub async fn dispatch_tool_with_cancel(
                             | agent_engine::AgentEvent::JobFailed { job_id, .. } => Some(job_id.as_str()),
                             agent_engine::AgentEvent::ScheduleTriggered { .. } => None,
                         };
-                        if root_job_id.is_none() {
-                            if let agent_engine::AgentEvent::JobStarted { job_id, .. } = &ev {
-                                root_job_id = Some(job_id.clone());
-                            }
-                        }
-                        if let (Some(root_id), Some(cur_id)) = (root_job_id.as_deref(), ev_job_id) {
-                            if cur_id != root_id {
-                                // Ignore nested child sub-agent events so they neither pollute the
-                                // parent chat stream nor terminate the parent forwarder prematurely!
+                        if let Some(cur_id) = ev_job_id {
+                            if cur_id != expected_job_id.as_str() {
+                                // Strictly filter to this run's pre-assigned root_job_id from event #0:
+                                // prevents concurrent multi-window cross-talk AND child sub-agent leakage.
                                 continue;
                             }
                         }
@@ -1674,6 +1670,7 @@ pub async fn dispatch_tool_with_cancel(
             };
 
             let mut req = AgentRunRequest::simple(ws.clone(), prompt);
+            req.job_id_override = Some(root_job_id);
             req.session_id = Some(session_id.clone());
             req.prior_messages = prior_messages;
             req.seen_reads = prior_seen_reads;
@@ -5699,5 +5696,69 @@ mod tests {
         let alpha_after = list_persisted_sessions_with_global(&ws_alpha, Some(&global_dir), "all");
         assert_eq!(alpha_after.last_workspace_session_id, None);
         assert_eq!(alpha_after.sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn v155_set_model_effort_only_preserves_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let mut rt = RuntimeConfig::default();
+        rt.system.active_model = "deepseek/model-a".to_string();
+        rt.system.active_effort = "high".to_string();
+        let ep: harness_core::config::ApiProviderEndpoint = serde_json::from_value(json!({
+            "id": "ep1",
+            "display_name": "Test EP",
+            "protocol": "open_ai_compat",
+            "base_url": "http://127.0.0.1:9/v1",
+            "enabled": true,
+            "discovered_models": [
+                { "id": "deepseek/model-a", "name": "Model A", "context_window": 128000 },
+                { "id": "glm/model-b", "name": "Model B", "context_window": 128000 }
+            ]
+        }))
+        .unwrap();
+        rt.providers.endpoints.push(ep);
+
+        let cfg = ConfigManager::in_memory(rt);
+        let engine = Arc::new(AgentEngine::new(
+            Arc::clone(&cfg),
+            Arc::new(FileLockManager::in_memory()),
+            Arc::new(JobPackager::new(ws).unwrap()),
+            Arc::new(KeyPool::from_endpoints(Vec::new())),
+        ));
+        let ctx = McpServerContext::new(cfg, ws.to_path_buf(), engine);
+
+        // Updating ONLY model_efforts for model-b must NEVER overwrite active_model (model-a) or active_effort (high)!
+        let _ = dispatch_tool(
+            &ctx,
+            "set_runtime_config",
+            json!({
+                "model_efforts": { "glm/model-b": "low" }
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let after = ctx.config.get();
+        assert_eq!(after.system.active_model, "deepseek/model-a");
+        assert_eq!(after.system.active_effort, "high");
+        let model_b = after
+            .providers
+            .endpoints
+            .iter()
+            .flat_map(|e| e.discovered_models.iter())
+            .find(|m| m.id == "glm/model-b")
+            .unwrap();
+        assert_eq!(model_b.effort_override.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn v155_job_id_override_sets_deterministic_root_id() {
+        let mut req = AgentRunRequest::simple(PathBuf::from("."), "hello");
+        assert!(req.job_id_override.is_none());
+        req.job_id_override = Some("job_deterministic_win2".to_string());
+        assert_eq!(req.job_id_override.as_deref(), Some("job_deterministic_win2"));
     }
 }

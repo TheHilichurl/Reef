@@ -9,7 +9,7 @@
     Zero personal settings, zero secrets, zero workspace paths.
 #>
 param(
-    [string]$Version = "1.5.4",
+    [string]$Version = "1.5.5",
     [switch]$SkipBuild,
     [switch]$SkipZip,
     [switch]$BuildInstaller
@@ -215,10 +215,11 @@ console.log('CANON_ICON_OK=' + ico.length);
         [IO.File]::WriteAllText($stagedProd, ($prod | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
     }
 
-    # Write latest native Electron Taskbar Icon + AppUserModelId + Reefy Bridge hook directly into staged runtime
+    # Write latest native Electron Taskbar Icon + AppUserModelId + Multi-Window Reefy Bridge + OS Desktop Notification hook
     $hookJs = @'
-// Reef Native Electron Live RGB Taskbar Icon + Reefy Workbench Bridge Hook
-import { app, BrowserWindow, nativeImage } from "electron";
+// Reef Native Electron Live RGB Taskbar Icon + Reefy Workbench Bridge + OS Desktop Notification Hook
+import { app, BrowserWindow, nativeImage, Notification } from "electron";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -227,18 +228,35 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rtRoot = path.resolve(__dirname, "..", "..", "..");
 const dataDir = path.join(rtRoot, "data");
 const signalPath = path.join(dataDir, "reef-icon-signal.json");
+const notifySignalPath = path.join(dataDir, "reef-notify-signal.json");
 const reefyBridgePath = path.join(dataDir, "reefy-bridge.json");
+const reefyBridgesPath = path.join(dataDir, "reefy-bridges.json");
 const fallbackIco = path.join(dataDir, "reef-app.ico");
 const fallbackPng = path.join(dataDir, "reef-app.png");
 const win32CodeIco = path.resolve(__dirname, "..", "resources", "win32", "code.ico");
 const appAssetIco = path.resolve(rtRoot, "..", "assets", "reef-icon.ico");
 const appAssetPng = path.resolve(rtRoot, "..", "assets", "reef-icon.png");
 
+const REEF_AUMID = "Reef.IDE";
 try {
   if (process.platform === "win32" && typeof app.setAppUserModelId === "function") {
-    app.setAppUserModelId("Reef.IDE");
+    app.setAppUserModelId(REEF_AUMID);
   }
 } catch {}
+
+// Ensure HKCU AppUserModelId is registered so Windows 10/11 Action Center always displays native Reef toasts
+function ensureWindowsAumidRegistered() {
+  if (process.platform !== "win32") return;
+  try {
+    const key = `HKCU\\Software\\Classes\\AppUserModelId\\${REEF_AUMID}`;
+    const iconUri = [fallbackPng, appAssetPng, fallbackIco, appAssetIco].find((p) => p && fs.existsSync(p)) || "";
+    execFile("reg.exe", ["add", key, "/v", "DisplayName", "/t", "REG_SZ", "/d", "Reef", "/f"], { windowsHide: true }, () => {});
+    if (iconUri) {
+      execFile("reg.exe", ["add", key, "/v", "IconUri", "/t", "REG_SZ", "/d", iconUri, "/f"], { windowsHide: true }, () => {});
+    }
+  } catch {}
+}
+ensureWindowsAumidRegistered();
 
 function resolveIconCandidates() {
   const out = [];
@@ -273,21 +291,83 @@ function applyIconToWin(win) {
   }
 }
 
-function readReefyBridge() {
+const winBridgeAssigned = new WeakMap();
+
+function isPidAlive(pid) {
+  const n = Number(pid || 0);
+  if (!n || n <= 0) return false;
   try {
-    if (!fs.existsSync(reefyBridgePath)) return null;
-    const obj = JSON.parse(fs.readFileSync(reefyBridgePath, "utf8"));
-    if (obj && Number(obj.port) > 0 && obj.token) return obj;
-  } catch {}
-  return null;
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === "EPERM");
+  }
 }
 
-function pushReefyBridgeToWin(win) {
+function readReefyBridgeEntries() {
+  const out = [];
+  const now = Date.now();
+  try {
+    if (fs.existsSync(reefyBridgesPath)) {
+      const parsed = JSON.parse(fs.readFileSync(reefyBridgesPath, "utf8"));
+      const map = parsed && parsed.entries && typeof parsed.entries === "object" ? parsed.entries : {};
+      for (const k of Object.keys(map)) {
+        const entry = map[k];
+        if (!entry || !(Number(entry.port) > 0) || !entry.token) continue;
+        if (entry.ts && now - Number(entry.ts) > 12 * 3600 * 1000) continue;
+        if (entry.pid && !isPidAlive(entry.pid)) continue;
+        out.push(entry);
+      }
+    }
+  } catch {}
+  if (out.length) return out;
+  try {
+    if (fs.existsSync(reefyBridgePath)) {
+      const obj = JSON.parse(fs.readFileSync(reefyBridgePath, "utf8"));
+      if (obj && Number(obj.port) > 0 && obj.token) out.push(obj);
+    }
+  } catch {}
+  return out;
+}
+
+function selectReefyBridgeForWin(win) {
+  const entries = readReefyBridgeEntries();
+  if (!entries.length) return null;
+  if (entries.length === 1) return entries[0];
+  let title = "";
+  try {
+    title = String(win.getTitle() || "").toLowerCase();
+  } catch {}
+  let best = null;
+  let bestLen = -1;
+  for (const e of entries) {
+    const wn = String(e.workspaceName || "").trim().toLowerCase();
+    if (wn && title && title.includes(wn) && wn.length > bestLen) {
+      best = e;
+      bestLen = wn.length;
+    }
+  }
+  if (best) return best;
+  const prevKey = winBridgeAssigned.get(win);
+  if (prevKey) {
+    const stillLive = entries.find((e) => `${Number(e.port)}:${String(e.token)}` === prevKey);
+    if (stillLive) return stillLive;
+  }
+  const emptyEntry = entries.find((e) => !String(e.workspaceName || "").trim());
+  if (emptyEntry) return emptyEntry;
+  return entries.sort((a, b) => Number(b.ts || 0) - Number(a.ts || 0))[0];
+}
+
+function pushReefyBridgeToWin(win, force = false) {
   if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
-  const info = readReefyBridge();
+  const info = selectReefyBridgeForWin(win);
   if (!info) return;
   const port = Number(info.port);
-  const tok = JSON.stringify(String(info.token));
+  const tokStr = String(info.token);
+  const key = `${port}:${tokStr}`;
+  if (!force && winBridgeAssigned.get(win) === key) return;
+  winBridgeAssigned.set(win, key);
+  const tok = JSON.stringify(tokStr);
   win.webContents
     .executeJavaScript(`window.__reefyConnect && window.__reefyConnect(${port}, ${tok});`, true)
     .catch(() => {});
@@ -301,7 +381,7 @@ function applyAllIcons() {
 
 function pushBridgeAll() {
   try {
-    for (const win of BrowserWindow.getAllWindows()) pushReefyBridgeToWin(win);
+    for (const win of BrowserWindow.getAllWindows()) pushReefyBridgeToWin(win, false);
   } catch {}
 }
 
@@ -309,11 +389,14 @@ app.on("browser-window-created", (_ev, win) => {
   applyIconToWin(win);
   win.once("ready-to-show", () => {
     applyIconToWin(win);
-    pushReefyBridgeToWin(win);
+    pushReefyBridgeToWin(win, true);
   });
   win.webContents.on("did-finish-load", () => {
-    setTimeout(() => pushReefyBridgeToWin(win), 400);
-    setTimeout(() => pushReefyBridgeToWin(win), 1800);
+    setTimeout(() => pushReefyBridgeToWin(win, true), 400);
+    setTimeout(() => pushReefyBridgeToWin(win, true), 1800);
+  });
+  win.on("page-title-updated", () => {
+    setTimeout(() => pushReefyBridgeToWin(win, false), 150);
   });
   setTimeout(() => applyIconToWin(win), 600);
   setTimeout(() => applyIconToWin(win), 1800);
@@ -321,6 +404,78 @@ app.on("browser-window-created", (_ev, win) => {
 
 let lastSigKey = "";
 let lastBridgeKey = "";
+let lastNotifyId = "";
+try {
+  if (fs.existsSync(notifySignalPath)) {
+    const oldSig = JSON.parse(fs.readFileSync(notifySignalPath, "utf8"));
+    if (oldSig && oldSig.id) lastNotifyId = String(oldSig.id);
+  }
+} catch {}
+
+function findTargetWindowForNotify(workspaceName) {
+  const wins = BrowserWindow.getAllWindows().filter((w) => w && !w.isDestroyed());
+  if (!wins.length) return null;
+  const wn = String(workspaceName || "").trim().toLowerCase();
+  if (wn) {
+    const matched = wins.find((w) => {
+      try {
+        return String(w.getTitle() || "").toLowerCase().includes(wn);
+      } catch {
+        return false;
+      }
+    });
+    if (matched) return matched;
+  }
+  return wins[0];
+}
+
+function showNativeDesktopNotification(sig) {
+  if (!sig || !sig.id) return;
+  const sid = String(sig.id);
+  if (sid === lastNotifyId) return;
+  lastNotifyId = sid;
+  if (sig.ts && Date.now() - Number(sig.ts) > 15000) return;
+  const title = String(sig.title || "Reef").slice(0, 120);
+  const body = String(sig.body || "").slice(0, 240);
+  try {
+    if (Notification && typeof Notification.isSupported === "function" && Notification.isSupported()) {
+      let iconObj = undefined;
+      for (const p of resolveIconCandidates()) {
+        if (p.toLowerCase().endsWith(".png")) {
+          try {
+            const img = nativeImage.createFromPath(p);
+            if (img && !img.isEmpty()) {
+              iconObj = img;
+              break;
+            }
+          } catch {}
+        }
+      }
+      const n = new Notification({
+        title,
+        body,
+        icon: iconObj,
+        silent: !!sig.silent,
+      });
+      n.on("click", () => {
+        const win = findTargetWindowForNotify(sig.workspaceName);
+        if (win && !win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+      });
+      n.show();
+    }
+  } catch {}
+  try {
+    const targetWin = findTargetWindowForNotify(sig.workspaceName);
+    if (targetWin && !targetWin.isDestroyed() && !targetWin.isFocused()) {
+      targetWin.flashFrame(true);
+    }
+  } catch {}
+}
+
 function checkSignals() {
   try {
     if (fs.existsSync(signalPath)) {
@@ -332,12 +487,23 @@ function checkSignals() {
     }
   } catch {}
   try {
-    if (fs.existsSync(reefyBridgePath)) {
-      const rawB = fs.readFileSync(reefyBridgePath, "utf8");
-      if (rawB && rawB !== lastBridgeKey) {
-        lastBridgeKey = rawB;
-        pushBridgeAll();
+    if (fs.existsSync(notifySignalPath)) {
+      const rawN = fs.readFileSync(notifySignalPath, "utf8");
+      if (rawN) {
+        const sig = JSON.parse(rawN);
+        if (sig && sig.id && String(sig.id) !== lastNotifyId) {
+          showNativeDesktopNotification(sig);
+        }
       }
+    }
+  } catch {}
+  try {
+    const rawMulti = fs.existsSync(reefyBridgesPath) ? fs.readFileSync(reefyBridgesPath, "utf8") : "";
+    const rawSingle = fs.existsSync(reefyBridgePath) ? fs.readFileSync(reefyBridgePath, "utf8") : "";
+    const combined = `${rawMulti}\n---\n${rawSingle}`;
+    if (combined !== lastBridgeKey) {
+      lastBridgeKey = combined;
+      pushBridgeAll();
     }
   } catch {}
 }
@@ -346,7 +512,7 @@ try {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.watch(dataDir, (_evt, fname) => {
     const f = String(fname || "");
-    if (f.includes("reef-icon-signal") || f.includes("reefy-bridge")) {
+    if (f.includes("reef-icon-signal") || f.includes("reef-notify-signal") || f.includes("reefy-bridge")) {
       setTimeout(checkSignals, 30);
     }
   });

@@ -275,6 +275,8 @@ pub struct AgentRunRequest {
     pub prior_plan_steps: Vec<(String, String)>,
     /// U-04 Optional live per-turn checkpoint sink updated after every completed tool cycle.
     pub live_checkpoint: Option<Arc<std::sync::Mutex<LiveTurnCheckpoint>>>,
+    /// Optional caller-provided deterministic job_id (eliminates multi-window event forwarder races).
+    pub job_id_override: Option<String>,
     /// Optional live mid-turn steering queue drained safely between turns and before loop exit.
     pub steer_queue: Option<Arc<std::sync::Mutex<VecDeque<SteerMessage>>>>,
 }
@@ -308,6 +310,7 @@ impl AgentRunRequest {
             approved_commands: HashSet::new(),
             prior_plan_steps: Vec::new(),
             live_checkpoint: None,
+            job_id_override: None,
             steer_queue: None,
         }
     }
@@ -1437,7 +1440,11 @@ impl AgentEngine {
         req: AgentRunRequest,
         cancel: CancellationToken,
     ) -> Result<AgentRunResult, EngineError> {
-        let job_id = format!("job_{}", ulid::Ulid::new());
+        let job_id = req
+            .job_id_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("job_{}", ulid::Ulid::new()));
         let batch_id = format!("batch_{}", ulid::Ulid::new());
         let session_id = req
             .session_id
