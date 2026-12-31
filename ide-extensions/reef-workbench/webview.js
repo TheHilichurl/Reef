@@ -193,6 +193,7 @@
     historyOpen: false,
     historySearchOpen: false,
     historyQuery: "",
+    historyScope: "all",
     activeEditor: null,
     activeCtxDismissed: false,
     queuedPrompts: [],
@@ -1732,13 +1733,18 @@
         if (mid === ORCHESTRATOR_ID) {
           state.activeModelId = ORCHESTRATOR_ID;
           state.expandedModelId = ORCHESTRATOR_ID;
+          vscode.postMessage({
+            type: "setActiveModel",
+            modelId: ORCHESTRATOR_ID,
+            effort: state.orchPlannerEffort || "high",
+          });
           renderModelPill();
           renderModelPopover();
           return;
         }
         const curEff = state.modelEfforts[mid] || "default";
         state.expandedModelId = mid;
-        setActiveModelAndEffort(mid, curEff, false);
+        setActiveModelAndEffort(mid, curEff, true);
       });
     });
 
@@ -1930,21 +1936,34 @@
   function renderHistoryDrawer() {
     const drawer = $("historyDrawer");
     if (!drawer) return;
+    const allSessions = Array.isArray(state.sessions) ? state.sessions : [];
+    const wsSessionsCount = allSessions.filter((s) => s && s.is_current_workspace === true).length;
+    const scope = state.historyScope === "workspace" ? "workspace" : "all";
+    const scoped =
+      scope === "workspace"
+        ? allSessions.filter((s) => s && s.is_current_workspace === true)
+        : allSessions;
     const q = String(state.historyQuery || "").trim().toLowerCase();
     const filtered = q
-      ? state.sessions.filter(
+      ? scoped.filter(
           (s) =>
             String(s.title || "").toLowerCase().includes(q) ||
-            String(s.session_id || "").toLowerCase().includes(q)
+            String(s.session_id || "").toLowerCase().includes(q) ||
+            String(s.workspace_name || "").toLowerCase().includes(q)
         )
-      : state.sessions;
+      : scoped;
 
     const listHtml = filtered.length
       ? filtered
           .map((s) => {
             const relTime = fmtRelativeTime(s.updated_at || s.created_at) || "";
             const shortMod = String(s.model || "").split("/").pop() || "model";
-            const metaLine = `${shortMod} · ${s.message_count || 0} msg · ${fmtCost(s.total_cost_usd || 0)}`;
+            const wsName = String(s.workspace_name || "").trim();
+            const wsTag =
+              wsName && s.is_current_workspace === false
+                ? `<span class="hd-ws-badge" title="${esc(s.workspace_path || wsName)}">${esc(wsName)}</span>`
+                : "";
+            const metaLine = `${wsName ? wsName + " · " : ""}${shortMod} · ${s.message_count || 0} msg · ${fmtCost(s.total_cost_usd || 0)}`;
             const isRenaming = state.renamingSessionId === s.session_id;
             const pinMark = s.pinned ? `<span class="hd-pin-dot" title="Pinned">${ICONS.pin}</span>` : "";
             if (isRenaming) {
@@ -1953,7 +1972,7 @@
               </div>`;
             }
             return `<div class="hd-row ${s.session_id === state.sessionId ? "active" : ""}" data-sid="${esc(s.session_id)}" data-meta="${esc(metaLine)}" title="${esc((s.title || s.session_id) + " — " + metaLine)}">
-              <span class="hd-row-title">${pinMark}<span>${esc(s.title || s.session_id)}</span></span>
+              <span class="hd-row-title">${pinMark}<span class="hd-row-title-txt">${esc(s.title || s.session_id)}</span>${wsTag}</span>
               <span class="hd-row-time">${esc(relTime)}</span>
               <div class="hd-row-actions">
                 <button type="button" class="hd-row-act-btn pin-sess ${s.pinned ? "pinned" : ""}" data-sid="${esc(s.session_id)}" data-pinned="${s.pinned ? "true" : "false"}" title="${s.pinned ? "Unpin" : "Pin to top"}">${ICONS.pin}</button>
@@ -1964,7 +1983,13 @@
             </div>`;
           })
           .join("")
-      : `<div style="padding:14px 10px;color:var(--muted);font-size:12.5px">${q ? "No matching conversations." : "No previous conversations yet."}</div>`;
+      : `<div style="padding:14px 10px;color:var(--muted);font-size:12.5px">${
+          q
+            ? "No matching conversations."
+            : scope === "workspace"
+            ? "No conversations in this workspace yet."
+            : "No previous conversations yet."
+        }</div>`;
 
     drawer.innerHTML = `
       <div class="hd-top">
@@ -1978,17 +2003,32 @@
         <span>Conversations</span>
         <button type="button" class="icon-btn sm" id="btnDrawerSearchToggle" data-tip="Filter conversations" data-tip-pos="bottom">${ICONS.search}</button>
       </div>
+      <div class="hd-scope-tabs" role="tablist">
+        <button type="button" class="hd-scope-tab ${scope === "all" ? "active" : ""}" data-scope="all">All (${allSessions.length})</button>
+        <button type="button" class="hd-scope-tab ${scope === "workspace" ? "active" : ""}" data-scope="workspace">This Workspace (${wsSessionsCount})</button>
+      </div>
       <div class="hd-search-wrap ${state.historySearchOpen || state.historyQuery ? "show" : ""}" id="hdSearchWrap">
-        <input type="text" class="history-search" id="historySearchInput" placeholder="Search conversations..." value="${esc(state.historyQuery || "")}" />
+        <input type="text" class="history-search" id="historySearchInput" placeholder="Search title or workspace..." value="${esc(state.historyQuery || "")}" />
       </div>
       <div class="hd-list">${listHtml}</div>
-      <div class="hd-hover-meta" id="hdHoverMeta">${state.sessions.length} conversation${state.sessions.length === 1 ? "" : "s"}</div>
+      <div class="hd-hover-meta" id="hdHoverMeta">${filtered.length} conversation${filtered.length === 1 ? "" : "s"}</div>
       <div class="hd-foot">
         <button type="button" class="hd-settings-btn" id="btnDrawerSettings">
           ${ICONS.gear}
           <span>Settings</span>
         </button>
       </div>`;
+
+    drawer.querySelectorAll(".hd-scope-tab").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const nextScope = btn.dataset.scope === "workspace" ? "workspace" : "all";
+        if (state.historyScope !== nextScope) {
+          state.historyScope = nextScope;
+          renderHistoryDrawer();
+        }
+      });
+    });
 
     if ($("btnCloseDrawer")) $("btnCloseDrawer").addEventListener("click", () => closeHistoryDrawer());
     if ($("btnDrawerNewChat")) {
@@ -4376,6 +4416,36 @@
           if (state.caps.worker_effort) {
             state.orchExecutorEffort = state.caps.worker_effort;
           }
+          // Restore per-model effort overrides & last-selected active model across IDE restarts
+          const discModels = getAllDiscoveredModels();
+          discModels.forEach((dm) => {
+            if (dm && dm.id && dm.effort_override && !state.modelEfforts[dm.id]) {
+              state.modelEfforts[dm.id] = String(dm.effort_override).toLowerCase();
+            }
+          });
+          if (!state.activeModelId) {
+            const savedMid = String(state.caps.active_model || "").trim();
+            const hasSaved =
+              savedMid === ORCHESTRATOR_ID ||
+              (savedMid && discModels.some((m) => m.id === savedMid));
+            if (hasSaved) {
+              state.activeModelId = savedMid;
+              const savedEff = String(
+                state.caps.active_effort || state.modelEfforts[savedMid] || "default"
+              ).toLowerCase();
+              state.effort = EFFORT_TIERS.some((t) => t.id === savedEff) ? savedEff : "default";
+              if (savedMid !== ORCHESTRATOR_ID) state.modelEfforts[savedMid] = state.effort;
+            } else if (
+              state.caps.orchestrator_model &&
+              discModels.some((m) => m.id === state.caps.orchestrator_model)
+            ) {
+              state.activeModelId = state.caps.orchestrator_model;
+              const ovEff = String(
+                state.modelEfforts[state.activeModelId] || "default"
+              ).toLowerCase();
+              state.effort = EFFORT_TIERS.some((t) => t.id === ovEff) ? ovEff : "default";
+            }
+          }
           if (state.caps.ui_theme) {
             applyThemeCssVariables(
               state.caps.ui_theme,
@@ -4498,6 +4568,9 @@
         if (state.modelPopoverOpen) renderModelPopover();
         break;
       case "sessionLoaded": {
+        if (msg.autoResumed && (state.busy || state.currentAssistant || state.messages.length > 0)) {
+          break;
+        }
         const s = msg.session || {};
         state.sessionId = s.session_id || state.sessionId;
         state.sessionTitle = s.title || state.sessionId;
@@ -5182,6 +5255,13 @@
           state.orchPlannerEffort = boot.caps.orchestrator_effort;
         }
         if (boot.caps.worker_effort) state.orchExecutorEffort = boot.caps.worker_effort;
+        if (boot.caps.active_model && !state.activeModelId) {
+          state.activeModelId = String(boot.caps.active_model).trim();
+          if (boot.caps.active_effort) {
+            const be = String(boot.caps.active_effort).toLowerCase();
+            if (EFFORT_TIERS.some((t) => t.id === be)) state.effort = be;
+          }
+        }
         if (boot.caps.prompt_delivery_mode) {
           state.promptDeliveryMode = boot.caps.prompt_delivery_mode === "direct" ? "direct" : "queue";
         }

@@ -1,8 +1,8 @@
 ; Reef IDE 1-Click Windows x64 Standalone Installer & Seamless In-Place Upgrader (Inno Setup 6)
-; Compiles via: scripts\package_release.ps1 -Version 1.5.3 -BuildInstaller
+; Compiles via: scripts\package_release.ps1 -Version 1.5.4 -BuildInstaller
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.3"
+  #define MyAppVersion "1.5.4"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\Reef-stage"
@@ -44,9 +44,11 @@ ChangesEnvironment=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [InstallDelete]
-; Clean up obsolete legacy host binaries & stale built-in extension trees on in-place upgrades
+; Clean up obsolete legacy host binaries, duplicate legacy Reef.lnk shortcuts & stale built-in extension trees on upgrades
 Type: files; Name: "{app}\ide-runtime\VSCodium.exe"
 Type: files; Name: "{app}\ide-runtime\VSCodium.VisualElementsManifest.xml"
+Type: files; Name: "{autodesktop}\Reef.lnk"
+Type: files; Name: "{autoprograms}\Reef.lnk"
 Type: filesandordirs; Name: "{app}\ide-runtime\resources\app\extensions\reef-workbench"
 Type: filesandordirs; Name: "{app}\ide-runtime\resources\app\extensions\reef-theme-pack"
 

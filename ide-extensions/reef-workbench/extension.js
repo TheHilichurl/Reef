@@ -15,12 +15,29 @@ const { ReefyWsBridge } = require("./reefy_ws_bridge.js");
 
 const DEFAULT_PIPE = "\\\\.\\pipe\\reef_mcp";
 const TELEMETRY_POLL_MS = 25000;
+let activePipeOverride = "";
 
 function getConfig() {
   return vscode.workspace.getConfiguration("reef");
 }
 
+function normalizePathForCompare(p) {
+  return String(p || "")
+    .trim()
+    .replace(/^\\\\\?\\/, "")
+    .replace(/[\\/]+/g, "\\")
+    .replace(/\\+$/, "")
+    .toLowerCase();
+}
+
+function scopedPipeForRoot(cfgRoot) {
+  const norm = normalizePathForCompare(cfgRoot);
+  const hash = crypto.createHash("sha256").update(norm).digest("hex").slice(0, 8);
+  return `${DEFAULT_PIPE}_${hash}`;
+}
+
 function getPipePath() {
+  if (activePipeOverride) return activePipeOverride;
   return String(process.env.REEF_PIPE_NAME || "").trim() || getConfig().get("pipeName") || DEFAULT_PIPE;
 }
 
@@ -262,16 +279,37 @@ function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride, ab
 }
 
 async function ensureDaemonRunning() {
+  const cfgRoot = resolveConfigRoot();
+  const explicitPipe = Boolean(String(process.env.REEF_PIPE_NAME || "").trim() || String(getConfig().get("pipeName") || "").trim());
   try {
     const caps = await callMcpPipe("list_capabilities", {}, null, 2500);
-    return { online: true, caps };
+    // Isolate per-installation daemons: if the default global pipe is held by a daemon from a
+    // DIFFERENT install directory (e.g. dev repo vs installed app), switch to our own scoped pipe
+    // so themes, settings, and API keys NEVER leak across installs.
+    if (
+      !explicitPipe &&
+      !activePipeOverride &&
+      caps &&
+      caps.config_root &&
+      cfgRoot &&
+      normalizePathForCompare(caps.config_root) !== normalizePathForCompare(cfgRoot)
+    ) {
+      activePipeOverride = scopedPipeForRoot(cfgRoot);
+      try {
+        const scopedCaps = await callMcpPipe("list_capabilities", {}, null, 1800);
+        return { online: true, caps: scopedCaps };
+      } catch {
+        // Fall through to spawn our own install's daemon on activePipeOverride
+      }
+    } else {
+      return { online: true, caps };
+    }
   } catch {
     // Spawn background daemon automatically
   }
   const exe = resolveDaemonExe();
   if (!exe) return { online: false, caps: null };
 
-  const cfgRoot = resolveConfigRoot();
   const child = cp.spawn(exe, ["daemon", "--pipe", getPipePath()], {
     cwd: cfgRoot,
     env: { ...process.env, REEF_WORKSPACE: cfgRoot },
@@ -688,6 +726,7 @@ class ReefWorkbenchHost {
     this._driverRuns = new Map();
     this._activeRuns = new Map();
     this._latestDriverRun = null;
+    this._autoResumedWebviews = new WeakSet();
     const diskCfg = readSystemConfigSync(resolveConfigRoot());
     const storedCaps =
       context && context.globalState && typeof context.globalState.get === "function"
@@ -710,6 +749,7 @@ class ReefWorkbenchHost {
       this.uiBg,
       this.uiStyle
     );
+    this.syncWorkbenchColorsIfDrifted(this.currentTheme).catch(() => {});
     const initPartColors =
       diskCfg.mascot_part_colors && typeof diskCfg.mascot_part_colors === "object"
         ? diskCfg.mascot_part_colors
@@ -2299,6 +2339,9 @@ Write-Output ("OK:" + $w + "x" + $ht)
           this.uiBg,
           this.uiStyle
         );
+        // Ensure IDE shell colors (workbench.colorTheme + colorCustomizations) stay 100% locked
+        // in sync with Chat webview colors on startup & upgrade — zero color split between panes!
+        this.syncWorkbenchColorsIfDrifted(this.currentTheme).catch(() => {});
       }
       this.mascotConfig = {
         mascot_enabled: st.caps.mascot_enabled !== false,
@@ -2334,6 +2377,40 @@ Write-Output ("OK:" + $w + "x" + $ht)
     };
     if (targetWebview) this.safePost(targetWebview, payload);
     else this.postAll(payload);
+  }
+
+  async syncWorkbenchColorsIfDrifted(resolved) {
+    if (!resolved || this._syncingWbColors) return;
+    this._syncingWbColors = true;
+    try {
+      const wbCfg = vscode.workspace.getConfiguration("workbench");
+      if (!wbCfg || typeof wbCfg.get !== "function" || typeof wbCfg.update !== "function") return;
+      const curTheme = String(wbCfg.get("colorTheme") || "");
+      const curCustom = wbCfg.get("colorCustomizations") || {};
+      const expected = brand.buildVscodeColorCustomizations(resolved);
+      const drifted =
+        curTheme !== resolved.vscodeTheme ||
+        curCustom["editor.background"] !== expected["editor.background"] ||
+        curCustom["sideBar.background"] !== expected["sideBar.background"] ||
+        curCustom["activityBar.activeBorder"] !== expected["activityBar.activeBorder"];
+      if (drifted) {
+        await Promise.all([
+          wbCfg.update("colorTheme", resolved.vscodeTheme, vscode.ConfigurationTarget.Global),
+          wbCfg.update("colorCustomizations", expected, vscode.ConfigurationTarget.Global),
+        ]);
+      }
+      if (this.reefyBridge && this.reefyBridge.connectedCount > 0) {
+        this.reefyBridge.broadcast({
+          type: "themeUpdate",
+          uiStyle: resolved.uiStyle || "standard",
+          themeKind: resolved.kind,
+          accentHex: resolved.accent,
+          config: { ...this.mascotConfig },
+        });
+      }
+    } catch {} finally {
+      this._syncingWbColors = false;
+    }
   }
 
   async applyThemeAndIcons(themeId, customAccent, customBg, uiStyle) {
@@ -2428,6 +2505,39 @@ Write-Output ("OK:" + $w + "x" + $ht)
           if (webview === this.primaryChatWebview) this.webviewReady = true;
           await this.refreshStatus(webview);
           await this.broadcastTelemetry(10, webview);
+          // Load global cross-workspace chat history & auto-resume this workspace's most recent conversation!
+          if (
+            webview === this.primaryChatWebview &&
+            !process.env.REEF_UI_DRIVER_PORT &&
+            !this._autoResumedWebviews.has(webview)
+          ) {
+            this._autoResumedWebviews.add(webview);
+            callMcpPipe("sessions_list", { workspace: ws, scope: "all" })
+              .then(async (listRes) => {
+                this.safePost(webview, {
+                  type: "sessionsList",
+                  sessions: (listRes && listRes.sessions) || [],
+                  workspaceName: (listRes && listRes.workspace_name) || "",
+                });
+                const lastSid = listRes && listRes.last_workspace_session_id;
+                if (lastSid) {
+                  try {
+                    const loaded = await callMcpPipe("session_load", {
+                      workspace: ws,
+                      session_id: lastSid,
+                    });
+                    if (loaded && Array.isArray(loaded.messages) && loaded.messages.length > 0) {
+                      this.safePost(webview, {
+                        type: "sessionLoaded",
+                        session: loaded,
+                        autoResumed: true,
+                      });
+                    }
+                  } catch {}
+                }
+              })
+              .catch(() => {});
+          }
           callMcpPipe("skills_list", { workspace: ws })
             .then((skRes) => {
               this.safePost(webview, {
@@ -2592,8 +2702,12 @@ Write-Output ("OK:" + $w + "x" + $ht)
           break;
         }
         case "listSessions": {
-          const res = await callMcpPipe("sessions_list", { workspace: ws });
-          this.safePost(webview, { type: "sessionsList", sessions: res.sessions || [] });
+          const res = await callMcpPipe("sessions_list", { workspace: ws, scope: "all" });
+          this.safePost(webview, {
+            type: "sessionsList",
+            sessions: res.sessions || [],
+            workspaceName: res.workspace_name || "",
+          });
           break;
         }
         case "loadSession": {
@@ -2606,8 +2720,12 @@ Write-Output ("OK:" + $w + "x" + $ht)
         }
         case "deleteSession": {
           await callMcpPipe("session_delete", { workspace: ws, session_id: msg.sessionId });
-          const res = await callMcpPipe("sessions_list", { workspace: ws });
-          this.safePost(webview, { type: "sessionsList", sessions: res.sessions || [] });
+          const res = await callMcpPipe("sessions_list", { workspace: ws, scope: "all" });
+          this.safePost(webview, {
+            type: "sessionsList",
+            sessions: res.sessions || [],
+            workspaceName: res.workspace_name || "",
+          });
           break;
         }
         case "renameSession": {
@@ -2616,8 +2734,12 @@ Write-Output ("OK:" + $w + "x" + $ht)
             session_id: msg.sessionId,
             title: msg.title,
           });
-          const res = await callMcpPipe("sessions_list", { workspace: ws });
-          this.safePost(webview, { type: "sessionsList", sessions: res.sessions || [] });
+          const res = await callMcpPipe("sessions_list", { workspace: ws, scope: "all" });
+          this.safePost(webview, {
+            type: "sessionsList",
+            sessions: res.sessions || [],
+            workspaceName: res.workspace_name || "",
+          });
           break;
         }
         case "pinSession": {
@@ -2626,8 +2748,12 @@ Write-Output ("OK:" + $w + "x" + $ht)
             session_id: msg.sessionId,
             pinned: !!msg.pinned,
           });
-          const res = await callMcpPipe("sessions_list", { workspace: ws });
-          this.safePost(webview, { type: "sessionsList", sessions: res.sessions || [] });
+          const res = await callMcpPipe("sessions_list", { workspace: ws, scope: "all" });
+          this.safePost(webview, {
+            type: "sessionsList",
+            sessions: res.sessions || [],
+            workspaceName: res.workspace_name || "",
+          });
           break;
         }
         case "rewindSession": {
@@ -2693,11 +2819,21 @@ Write-Output ("OK:" + $w + "x" + $ht)
         }
         case "selectOrchestratorInChat": {
           await callMcpPipe("set_runtime_config", {
+            active_model: "reef/orchestrator",
+            active_effort: msg.plannerEffort || "high",
             orchestrator_model: msg.plannerModel || undefined,
             orchestrator_effort: msg.plannerEffort || "high",
             worker_model: msg.executorModel || undefined,
             worker_effort: msg.executorEffort || "low",
           });
+          if (this.cachedCaps) {
+            this.cachedCaps = {
+              ...this.cachedCaps,
+              active_model: "reef/orchestrator",
+              active_effort: msg.plannerEffort || "high",
+            };
+            this._persistCachedCaps();
+          }
           this.postAll({
             type: "selectOrchestrator",
             plannerModel: msg.plannerModel || "",
@@ -2732,11 +2868,26 @@ Write-Output ("OK:" + $w + "x" + $ht)
           await this.broadcastTelemetry(10);
           break;
         }
+        case "setActiveModel":
         case "setModelEffort": {
-          if (msg.modelId && msg.effort) {
-            await callMcpPipe("set_runtime_config", {
-              model_efforts: { [msg.modelId]: msg.effort },
-            });
+          if (msg.modelId) {
+            const eff = String(msg.effort || "default").toLowerCase();
+            const payload = {
+              active_model: String(msg.modelId),
+              active_effort: eff,
+            };
+            if (msg.modelId !== "reef/orchestrator" && eff) {
+              payload.model_efforts = { [msg.modelId]: eff };
+            }
+            if (this.cachedCaps) {
+              this.cachedCaps = {
+                ...this.cachedCaps,
+                active_model: payload.active_model,
+                active_effort: payload.active_effort,
+              };
+              this._persistCachedCaps();
+            }
+            await callMcpPipe("set_runtime_config", payload);
             await this.refreshStatus();
           }
           break;
@@ -3922,16 +4073,22 @@ function activate(context) {
     setTimeout(() => {
       dockAgentInRightSecondarySidebar();
       pushActiveEditor();
-      // Sync live window taskbar & desktop coral icon to match current theme
+      // Sync live window taskbar icon & IDE colors to match saved theme (NEVER overwrite Desktop shortcuts on boot!)
       ensureDaemonRunning().then((st) => {
         const tid = (st.caps && st.caps.ui_theme) || "obsidian";
         const acc = (st.caps && st.caps.ui_accent) || "";
+        const bg = (st.caps && st.caps.ui_bg) || "";
+        const style = (st.caps && st.caps.ui_style) || "standard";
+        if (activeHost && st.caps) {
+          activeHost.syncWorkbenchColorsIfDrifted(brand.resolveTheme(tid, acc, bg, style)).catch(() => {});
+        }
         iconEngine.syncAllAppIcons({
           repoRoot: resolveConfigRoot(),
           extensionDir: context.extensionUri ? context.extensionUri.fsPath : "",
           themeId: tid,
           customAccent: acc,
           updateLiveWindow: true,
+          syncDesktopShortcut: false,
         });
       }).catch(() => {});
     }, process.env.REEF_UI_DRIVER_PORT ? 350 : 900);

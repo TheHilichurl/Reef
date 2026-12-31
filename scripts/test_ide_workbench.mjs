@@ -31,7 +31,7 @@ const brand = require(path.join(EXT_DIR, "brand.js"));
 const modelIcons = require(path.join(EXT_DIR, "model_icons.js"));
 const iconEngine = require(path.join(EXT_DIR, "icon_engine.js"));
 assert.equal(brand.BRAND.name, "Reef");
-assert.equal(brand.BRAND.version, "1.5.3", "Brand version must be 1.5.3");
+assert.equal(brand.BRAND.version, "1.5.4", "Brand version must be 1.5.4");
 // Verify Custom Background (WCAG auto Dark/Light surface ladder) & Pixel 2D Style
 const customDarkBg = brand.resolveTheme("obsidian", "#ff3b7f", "#0b1220", "standard");
 assert.equal(customDarkBg.bg, "#0b1220");
@@ -985,7 +985,7 @@ assert.ok(bootSpHtml.includes('id="reef-settings-bootstrap"') && bootSpHtml.incl
 // Ensure third-party provider brand never leaks into Settings footer, Models list, or Model Popover quota card
 const spSrc = fs.readFileSync(path.join(EXT_DIR, "settings_panel.js"), "utf8");
 const wvSrc = fs.readFileSync(path.join(EXT_DIR, "webview.js"), "utf8");
-assert.ok(spSrc.includes('"v" + B.BRAND.version') && !spSrc.includes('"Connected · v"') && !spSrc.includes('caps.orchestrator_provider || "Connected"'), "Settings footer must show only version v1.5.3 (no Connected text or third-party brand)");
+assert.ok(spSrc.includes('"v" + B.BRAND.version') && !spSrc.includes('"Connected · v"') && !spSrc.includes('caps.orchestrator_provider || "Connected"'), "Settings footer must show only version v1.5.4 (no Connected text or third-party brand)");
 assert.ok(extSrc.includes("settings-gear-dark.svg") && extSrc.includes("panel.iconPath"), "Reef Settings editor tab must set gear iconPath");
 assert.ok(wvSrc.includes("<span>API Quota</span>") && !wvSrc.includes('caps.orchestrator_provider) || "API Quota"'), "Model Popover quota card must show brand-free API Quota");
 assert.ok(wvSrc.includes('class="mpop-title-col"') && wvSrc.includes('class="mpop-eff-sub"'), "Model row must place Effort below title on collapsed rows so model name never truncates");
@@ -1057,4 +1057,42 @@ const xmlNormalizedHtml = elements.get("pane-chat").innerHTML;
 assert.ok(xmlNormalizedHtml.includes('class="ask-card"') && xmlNormalizedHtml.includes("src/core.lua"), "Raw <ask_user> XML fallback must render as interactive .ask-card");
 assert.ok(!xmlNormalizedHtml.includes("&lt;ask_user&gt;") && !xmlNormalizedHtml.includes("<question>"), "Raw <ask_user> XML tags must NEVER leak into rendered chat text");
 
-console.log("ALL REEF v1.5.3 WORKBENCH, STOP WATCHDOG, LIVE STEERING QUEUE, REEFY SDK v6.5, PIXEL 2D, FIM & HUNK REVIEW TESTS PASSED (100%)");
+// 25. v1.5.4 Startup Theme Sync, Per-Install Pipe Isolation, Single Shortcut Dedup & Global History + Auto-Resume
+assert.ok(extSrc.includes("syncWorkbenchColorsIfDrifted") && extSrc.includes("scopedPipeForRoot") && extSrc.includes("caps.config_root"), "extension.js must isolate per-install daemons and reconcile IDE/chat theme drift on boot");
+assert.ok(extSrc.includes("syncDesktopShortcut: false"), "Automatic startup icon sync must NEVER overwrite Desktop/Start Menu shortcuts");
+assert.ok(extSrc.includes("last_workspace_session_id") && extSrc.includes("autoResumed: true"), "extension.js must auto-resume the workspace's most recent conversation on boot");
+const iconEngSrc = fs.readFileSync(path.join(EXT_DIR, "icon_engine.js"), "utf8");
+assert.ok(iconEngSrc.includes("legacyDeskLnk") && iconEngSrc.includes("${brand.BRAND.name} IDE.lnk"), "icon_engine.js must standardize on Reef IDE.lnk and remove legacy Reef.lnk duplicates");
+
+// Verify Global History Drawer scope tabs (All vs This Workspace), cross-workspace badge, and safe autoResumed guard
+elements.get("btnNewChat").click();
+dispatch({
+  type: "sessionsList",
+  sessions: [
+    { session_id: "s_here", title: "Current Repo Work", workspace_name: "Reef_IDE", is_current_workspace: true, updated_at: new Date().toISOString() },
+    { session_id: "s_other", title: "Other Project Audit", workspace_name: "OtherApp", is_current_workspace: false, updated_at: new Date().toISOString() },
+  ],
+});
+const hdGlobalHtml = elements.get("historyDrawer").innerHTML;
+assert.ok(hdGlobalHtml.includes("All (2)") && hdGlobalHtml.includes("This Workspace (1)"), "History drawer must show All & This Workspace scope counts");
+assert.ok(hdGlobalHtml.includes("hd-ws-badge") && hdGlobalHtml.includes("OtherApp"), "Cross-workspace conversation must render workspace badge pill");
+// autoResumed loads cleanly when chat is empty
+dispatch({
+  type: "sessionLoaded",
+  autoResumed: true,
+  session: { session_id: "s_here", title: "Current Repo Work", messages: [{ role: "user", text: "Resumed prompt" }, { role: "assistant", text: "Resumed answer." }] },
+});
+assert.ok(elements.get("pane-chat").innerHTML.includes("Resumed answer."), "Auto-resume must populate empty chat on workspace open");
+// Late autoResumed must NEVER overwrite an already-populated chat
+dispatch({
+  type: "sessionLoaded",
+  autoResumed: true,
+  session: { session_id: "s_other", title: "Stale Late Resume", messages: [{ role: "user", text: "Should not overwrite" }] },
+});
+assert.ok(!elements.get("pane-chat").innerHTML.includes("Should not overwrite"), "Late autoResumed event must never clobber existing chat messages");
+
+// 26. v1.5.4 Sticky Active Model & Effort Persistence across IDE restarts
+assert.ok(extSrc.includes('case "setActiveModel":') && extSrc.includes("active_model: payload.active_model"), "extension.js must persist active_model & active_effort to system.toml");
+assert.ok(wvSrc.includes("setActiveModelAndEffort(mid, curEff, true)") && wvSrc.includes("state.caps.active_model"), "webview.js must persist model clicks and restore caps.active_model on startup instead of dropping to models[0]");
+
+console.log("ALL REEF v1.5.4 WORKBENCH, THEME SYNC, PIPE ISOLATION, GLOBAL HISTORY, STICKY MODEL & AUTO-RESUME TESTS PASSED (100%)");

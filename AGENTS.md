@@ -1,6 +1,6 @@
 # Reef Engineering & Architecture Guide (`AGENTS.md`)
 
-Single Source of Truth for developing and maintaining **Reef IDE (`v1.5.3`)** — a 100% standalone, local-first Windows native AI IDE and pure-Rust agent daemon.
+Single Source of Truth for developing and maintaining **Reef IDE (`v1.5.4`)** — a 100% standalone, local-first Windows native AI IDE and pure-Rust agent daemon.
 
 ## Core Invariants
 1. **100% Standalone, Zero Context Censorship & Zero Secret Leaks:** Source code, sessions, incremental indexes, and skills live locally under `<workspace>/.reef/` and `%APPDATA%\Reef\` (`~/.reef/` on Unix). API keys are encrypted exclusively in Windows DPAPI (`%APPDATA%\Reef\vault.dpapi`) and masked via `mask_registered_runtime_secrets`; technical tool/MCP/DAP outputs returned to the LLM are never filtered with `[REDACTED]`.

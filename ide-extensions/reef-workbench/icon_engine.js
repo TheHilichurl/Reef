@@ -571,7 +571,7 @@ function syncAllAppIcons({
       const winStyle = isInstalledApp ? 1 : 7;
       const repoLnkPath = path.join(repoRoot, "Launch-Reef.lnk");
       const deskDir = resolveWindowsDesktopDir();
-      const deskLnkName = isInstalledApp ? `${brand.BRAND.name} IDE.lnk` : `${brand.BRAND.name}.lnk`;
+      const deskLnkName = `${brand.BRAND.name} IDE.lnk`;
       desktopLnkPath = path.join(deskDir, deskLnkName);
       const escPs = (s) => String(s || "").replace(/'/g, "''");
 
@@ -585,6 +585,10 @@ function syncAllAppIcons({
         `$realStart = [Environment]::GetFolderPath('Programs')`,
         `$deskLnk = Join-Path $realDesk '${escPs(deskLnkName)}'`,
         `$startLnk = Join-Path $realStart '${escPs(brand.BRAND.name)} IDE.lnk'`,
+        `$legacyDeskLnk = Join-Path $realDesk '${escPs(brand.BRAND.name)}.lnk'`,
+        `$legacyStartLnk = Join-Path $realStart '${escPs(brand.BRAND.name)}.lnk'`,
+        isInstalledApp ? `if (Test-Path $legacyDeskLnk) { Remove-Item -Force $legacyDeskLnk }` : ``,
+        isInstalledApp ? `if (Test-Path $legacyStartLnk) { Remove-Item -Force $legacyStartLnk }` : ``,
         isInstalledApp ? `$targets = @()` : `$targets = @('${escPs(repoLnkPath)}')`,
         syncDesktopShortcut ? `$targets += $deskLnk` : ``,
         syncDesktopShortcut && isInstalledApp ? `if (Test-Path $startLnk) { $targets += $startLnk }` : ``,

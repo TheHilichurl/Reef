@@ -9,7 +9,7 @@
     Zero personal settings, zero secrets, zero workspace paths.
 #>
 param(
-    [string]$Version = "1.5.3",
+    [string]$Version = "1.5.4",
     [switch]$SkipBuild,
     [switch]$SkipZip,
     [switch]$BuildInstaller

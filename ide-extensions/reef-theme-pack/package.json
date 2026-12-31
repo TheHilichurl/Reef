@@ -2,7 +2,7 @@
   "name": "reef-theme-pack",
   "displayName": "Reef Theme Pack (Obsidian + Daylight)",
   "description": "Curated True Dark Obsidian & Daylight Paper themes for Reef with dynamic RGB accent and live Coral icon sync.",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "publisher": "reef",
   "engines": {
     "vscode": "^1.80.0"

@@ -462,6 +462,12 @@ pub struct SystemConfig {
     /// Behavior when user submits a prompt while agent is busy: `"queue"` (default) or `"direct"` (live steer).
     #[serde(default = "default_prompt_delivery_mode")]
     pub prompt_delivery_mode: String,
+    /// Last active model selected in the chat Model Picker (sticky across restarts; supports single model ID or `"reef/orchestrator"`).
+    #[serde(default)]
+    pub active_model: String,
+    /// Last active reasoning effort selected in the chat Model Picker (`"default"`, `"off"`, `"low"`, `"medium"`, `"high"`, `"max"`).
+    #[serde(default)]
+    pub active_effort: String,
     /// Show notification when an agent task completes or requests input (toggleable in Settings).
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
@@ -555,6 +561,8 @@ impl Default for SystemConfig {
             daily_budget_usd: default_daily_budget_usd(),
             stt_language: default_stt_language(),
             prompt_delivery_mode: default_prompt_delivery_mode(),
+            active_model: String::new(),
+            active_effort: String::new(),
             notify_on_complete: true,
             notify_sound: true,
             image_model: String::new(),

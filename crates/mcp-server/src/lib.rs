@@ -636,8 +636,14 @@ fn tool_catalog() -> Value {
             },
             {
                 "name": "sessions_list",
-                "description": "List persisted conversation sessions under agent-workspace/sessions/.",
-                "inputSchema": { "type": "object", "properties": { "workspace": { "type": "string" } } }
+                "description": "List persisted conversation sessions globally across all workspaces (or scoped to current workspace) plus last active session for the workspace.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["all", "workspace"] }
+                    }
+                }
             },
             {
                 "name": "session_load",
@@ -928,6 +934,7 @@ pub async fn dispatch_tool_with_cancel(
             Ok(json!({
                 "app_version": harness_core::APP_VERSION,
                 "app_active": true,
+                "config_root": ctx.default_workspace.display().to_string(),
                 "transport_mode": "api_native",
                 "master_switch": runtime.system.master_switch,
                 "auto_mcp_delegation": runtime.system.auto_mcp_delegation,
@@ -954,6 +961,8 @@ pub async fn dispatch_tool_with_cancel(
                 "daily_budget_usd": runtime.system.daily_budget_usd,
                 "stt_language": runtime.system.stt_language,
                 "prompt_delivery_mode": runtime.system.prompt_delivery_mode,
+                "active_model": runtime.system.active_model,
+                "active_effort": runtime.system.active_effort,
                 "notify_on_complete": runtime.system.notify_on_complete,
                 "notify_sound": runtime.system.notify_sound,
                 "image_model": runtime.system.image_model,
@@ -1326,6 +1335,20 @@ pub async fn dispatch_tool_with_cancel(
                 let clean = v.trim().to_ascii_lowercase();
                 if matches!(clean.as_str(), "queue" | "direct") {
                     runtime.system.prompt_delivery_mode = clean;
+                }
+            }
+            if let Some(v) = args.get("active_model").and_then(Value::as_str) {
+                runtime.system.active_model = v.trim().to_string();
+            }
+            if let Some(v) = args.get("active_effort").and_then(Value::as_str) {
+                let clean = v.trim().to_ascii_lowercase();
+                if clean.is_empty()
+                    || matches!(
+                        clean.as_str(),
+                        "default" | "off" | "low" | "medium" | "high" | "max"
+                    )
+                {
+                    runtime.system.active_effort = clean;
                 }
             }
             if let Some(v) = args.get("notify_on_complete").and_then(Value::as_bool) {
@@ -2675,13 +2698,30 @@ pub async fn dispatch_tool_with_cancel(
             let stopped = crud::stop_bg_process_by_id(id);
             Ok(json!({ "id": id, "stopped": stopped }))
         }
-        "sessions_list" => Ok(json!({ "sessions": list_persisted_sessions(&ws) })),
+        "sessions_list" => {
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .trim()
+                .to_ascii_lowercase();
+            let global_root = global_sessions_root();
+            let res = list_persisted_sessions_with_global(&ws, global_root.as_deref(), &scope);
+            Ok(json!({
+                "sessions": res.sessions,
+                "last_workspace_session_id": res.last_workspace_session_id,
+                "workspace_name": workspace_display_name(&ws),
+                "global_sessions_dir": global_root.as_ref().map(|p| p.display().to_string()),
+            }))
+        }
         "session_load" => {
             let sid = args
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing session_id".into()))?;
-            let loaded = load_persisted_session(&ws, sid).map_err(|e| (-32000, e))?;
+            let global_root = global_sessions_root();
+            let loaded = load_persisted_session_with_global(&ws, global_root.as_deref(), sid)
+                .map_err(|e| (-32000, e))?;
             {
                 let mut guard = ctx.sessions.lock().await;
                 let st = guard.entry(sid.to_string()).or_default();
@@ -2690,9 +2730,23 @@ pub async fn dispatch_tool_with_cancel(
                 st.backup_ids = loaded.backup_ids.clone();
                 st.last_prompt_tokens = loaded.last_prompt_tokens;
             }
+            if let Some(ref gr) = global_root {
+                let loaded_ws = loaded.workspace_path.as_deref().unwrap_or("");
+                if loaded_ws.is_empty()
+                    || normalize_workspace_key(Path::new(loaded_ws)) == normalize_workspace_key(&ws)
+                {
+                    record_workspace_last_session_in(gr, &ws, sid);
+                }
+            }
             let display_msgs = build_session_display_messages(&loaded.messages);
+            let diff_ws = loaded
+                .workspace_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| ws.clone());
             let file_diffs = if !loaded.backup_ids.is_empty() {
-                crud::inspect_backup_diffs(&ws, &loaded.backup_ids)
+                crud::inspect_backup_diffs(&diff_ws, &loaded.backup_ids)
             } else {
                 Vec::new()
             };
@@ -2700,6 +2754,8 @@ pub async fn dispatch_tool_with_cancel(
                 "session_id": sid,
                 "title": sanitize_session_title(&loaded.title, sid),
                 "model": loaded.model,
+                "workspace_path": loaded.workspace_path,
+                "workspace_name": loaded.workspace_name,
                 "last_prompt_tokens": loaded.last_prompt_tokens,
                 "applied_files": loaded.applied_files,
                 "backup_ids": loaded.backup_ids,
@@ -2712,13 +2768,10 @@ pub async fn dispatch_tool_with_cancel(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing session_id".into()))?;
-            let dir = session_dir_path(&ws, sid).map_err(|e| (-32602, e))?;
+            let global_root = global_sessions_root();
             ctx.sessions.lock().await.remove(sid);
-            let removed = if dir.exists() {
-                std::fs::remove_dir_all(&dir).is_ok()
-            } else {
-                false
-            };
+            let removed = delete_persisted_session_with_global(&ws, global_root.as_deref(), sid)
+                .map_err(|e| (-32602, e))?;
             Ok(json!({ "session_id": sid, "deleted": removed }))
         }
         "session_rename" => {
@@ -2733,25 +2786,30 @@ pub async fn dispatch_tool_with_cancel(
                 .filter(|s| !s.is_empty())
                 .ok_or((-32602, "missing title".into()))?;
             let clean_title: String = raw_title.chars().take(80).collect();
-            let dir = session_dir_path(&ws, sid).map_err(|e| (-32602, e))?;
-            let mp = dir.join("meta.json");
-            let hp = dir.join("history.json");
-            if let Ok(mut loaded) = load_persisted_session(&ws, sid) {
-                loaded.title = clean_title.clone();
-                loaded.custom_title = Some(clean_title.clone());
-                if let Ok(bytes) = serde_json::to_vec(&loaded) {
-                    let _ = std::fs::write(&hp, bytes);
-                }
-            }
-            if let Ok(raw) = std::fs::read_to_string(&mp) {
-                if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = mv.as_object_mut() {
-                        obj.insert("title".into(), Value::String(clean_title.clone()));
-                        obj.insert("custom_title".into(), Value::String(clean_title.clone()));
+            let global_root = global_sessions_root();
+            mutate_persisted_session_dirs(&ws, global_root.as_deref(), sid, |dir| {
+                let mp = dir.join("meta.json");
+                let hp = dir.join("history.json");
+                if let Ok(raw_h) = std::fs::read_to_string(&hp) {
+                    if let Ok(mut loaded) = serde_json::from_str::<PersistedSessionFile>(&raw_h) {
+                        loaded.title = clean_title.clone();
+                        loaded.custom_title = Some(clean_title.clone());
+                        if let Ok(bytes) = serde_json::to_vec(&loaded) {
+                            let _ = std::fs::write(&hp, bytes);
+                        }
                     }
-                    let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
                 }
-            }
+                if let Ok(raw) = std::fs::read_to_string(&mp) {
+                    if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(obj) = mv.as_object_mut() {
+                            obj.insert("title".into(), Value::String(clean_title.clone()));
+                            obj.insert("custom_title".into(), Value::String(clean_title.clone()));
+                        }
+                        let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
+                    }
+                }
+            })
+            .map_err(|e| (-32602, e))?;
             Ok(json!({ "ok": true, "session_id": sid, "title": clean_title }))
         }
         "session_pin" => {
@@ -2760,23 +2818,28 @@ pub async fn dispatch_tool_with_cancel(
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing session_id".into()))?;
             let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(true);
-            let dir = session_dir_path(&ws, sid).map_err(|e| (-32602, e))?;
-            let mp = dir.join("meta.json");
-            let hp = dir.join("history.json");
-            if let Ok(mut loaded) = load_persisted_session(&ws, sid) {
-                loaded.pinned = pinned;
-                if let Ok(bytes) = serde_json::to_vec(&loaded) {
-                    let _ = std::fs::write(&hp, bytes);
-                }
-            }
-            if let Ok(raw) = std::fs::read_to_string(&mp) {
-                if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = mv.as_object_mut() {
-                        obj.insert("pinned".into(), Value::Bool(pinned));
+            let global_root = global_sessions_root();
+            mutate_persisted_session_dirs(&ws, global_root.as_deref(), sid, |dir| {
+                let mp = dir.join("meta.json");
+                let hp = dir.join("history.json");
+                if let Ok(raw_h) = std::fs::read_to_string(&hp) {
+                    if let Ok(mut loaded) = serde_json::from_str::<PersistedSessionFile>(&raw_h) {
+                        loaded.pinned = pinned;
+                        if let Ok(bytes) = serde_json::to_vec(&loaded) {
+                            let _ = std::fs::write(&hp, bytes);
+                        }
                     }
-                    let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
                 }
-            }
+                if let Ok(raw) = std::fs::read_to_string(&mp) {
+                    if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(obj) = mv.as_object_mut() {
+                            obj.insert("pinned".into(), Value::Bool(pinned));
+                        }
+                        let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
+                    }
+                }
+            })
+            .map_err(|e| (-32602, e))?;
             Ok(json!({ "ok": true, "session_id": sid, "pinned": pinned }))
         }
         "session_rewind" => {
@@ -2788,11 +2851,12 @@ pub async fn dispatch_tool_with_cancel(
                 .get("user_turn_index")
                 .and_then(Value::as_u64)
                 .ok_or((-32602, "missing user_turn_index".into()))? as usize;
+            let global_root = global_sessions_root();
             let mut msgs: Vec<ChatMessage> = {
                 let guard = ctx.sessions.lock().await;
                 guard.get(sid).map(|s| s.messages.clone()).unwrap_or_default()
             };
-            let mut loaded_opt = load_persisted_session(&ws, sid).ok();
+            let loaded_opt = load_persisted_session_with_global(&ws, global_root.as_deref(), sid).ok();
             if msgs.is_empty() {
                 if let Some(ref l) = loaded_opt {
                     msgs = l.messages.clone();
@@ -2808,31 +2872,34 @@ pub async fn dispatch_tool_with_cancel(
                 let st = guard.entry(sid.to_string()).or_default();
                 st.messages = msgs.clone();
             }
-            if let Some(mut loaded) = loaded_opt.take() {
-                if let Ok(dir) = session_dir_path(&ws, sid) {
-                    let hp = dir.join("history.json");
-                    let bak = dir.join("history.rewind.bak.json");
-                    if hp.exists() {
-                        let _ = std::fs::copy(&hp, &bak);
-                    }
-                    loaded.messages = msgs.clone();
-                    loaded.message_count = remaining_user_turns;
-                    loaded.updated_at = chrono::Utc::now().to_rfc3339();
-                    if let Ok(bytes) = serde_json::to_vec(&loaded) {
-                        let _ = std::fs::write(&hp, bytes);
-                    }
-                    let mp = dir.join("meta.json");
-                    if let Ok(raw) = std::fs::read_to_string(&mp) {
-                        if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(obj) = mv.as_object_mut() {
-                                obj.insert("message_count".into(), json!(remaining_user_turns));
-                                obj.insert("updated_at".into(), Value::String(loaded.updated_at.clone()));
-                            }
-                            let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
+            let now_ts = chrono::Utc::now().to_rfc3339();
+            let _ = mutate_persisted_session_dirs(&ws, global_root.as_deref(), sid, |dir| {
+                let hp = dir.join("history.json");
+                let bak = dir.join("history.rewind.bak.json");
+                if hp.exists() {
+                    let _ = std::fs::copy(&hp, &bak);
+                }
+                if let Ok(raw_h) = std::fs::read_to_string(&hp) {
+                    if let Ok(mut loaded) = serde_json::from_str::<PersistedSessionFile>(&raw_h) {
+                        loaded.messages = msgs.clone();
+                        loaded.message_count = remaining_user_turns;
+                        loaded.updated_at = now_ts.clone();
+                        if let Ok(bytes) = serde_json::to_vec(&loaded) {
+                            let _ = std::fs::write(&hp, bytes);
                         }
                     }
                 }
-            }
+                let mp = dir.join("meta.json");
+                if let Ok(raw) = std::fs::read_to_string(&mp) {
+                    if let Ok(mut mv) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(obj) = mv.as_object_mut() {
+                            obj.insert("message_count".into(), json!(remaining_user_turns));
+                            obj.insert("updated_at".into(), Value::String(now_ts.clone()));
+                        }
+                        let _ = std::fs::write(&mp, serde_json::to_string_pretty(&mv).unwrap_or_default());
+                    }
+                }
+            });
             let display_msgs = build_session_display_messages(&msgs);
             Ok(json!({
                 "ok": true,
@@ -3722,6 +3789,10 @@ struct PersistedSessionFile {
     custom_title: Option<String>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    workspace_path: Option<String>,
+    #[serde(default)]
+    workspace_name: Option<String>,
     model: String,
     updated_at: String,
     last_prompt_tokens: u64,
@@ -3764,7 +3835,7 @@ fn validate_recipe_path(
     ))
 }
 
-fn session_dir_path(ws: &Path, session_id: &str) -> Result<PathBuf, String> {
+fn safe_session_slug(session_id: &str) -> Result<String, String> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains("..") {
         return Err(format!("invalid session_id '{session_id}'"));
@@ -3776,7 +3847,122 @@ fn session_dir_path(ws: &Path, session_id: &str) -> Result<PathBuf, String> {
     if safe.is_empty() || safe.chars().all(|c| c == '_') {
         return Err(format!("invalid session_id '{session_id}'"));
     }
+    Ok(safe)
+}
+
+fn session_dir_path(ws: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let safe = safe_session_slug(session_id)?;
     Ok(ws.join("agent-workspace").join("sessions").join(safe))
+}
+
+fn global_sessions_root() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("REEF_GLOBAL_SESSIONS_DIR") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata).join("Reef").join("sessions");
+            return Some(p);
+        }
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(".reef").join("sessions"))
+    }
+}
+
+fn normalize_workspace_key(ws: &Path) -> String {
+    let canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let mut s = canon.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    s.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn workspace_display_name(ws: &Path) -> String {
+    let canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let mut s = canon.to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    Path::new(&s)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| s)
+}
+
+fn clean_workspace_display_path(ws: &Path) -> String {
+    let canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let s = canon.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn record_workspace_last_session_in(global_root: &Path, ws: &Path, session_id: &str) {
+    let _ = std::fs::create_dir_all(global_root);
+    let idx_path = global_root.join("_workspace_last.json");
+    let mut map: serde_json::Map<String, Value> = std::fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let key = normalize_workspace_key(ws);
+    if session_id.trim().is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(
+            key,
+            json!({
+                "session_id": session_id,
+                "workspace_path": clean_workspace_display_path(ws),
+                "updated_at": chrono::Utc::now().to_rfc3339(),
+            }),
+        );
+    }
+    let _ = std::fs::write(
+        idx_path,
+        serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default(),
+    );
+}
+
+fn remove_session_from_workspace_last_in(global_root: &Path, session_id: &str) {
+    let idx_path = global_root.join("_workspace_last.json");
+    let Ok(raw) = std::fs::read_to_string(&idx_path) else {
+        return;
+    };
+    let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, Value>>(&raw) else {
+        return;
+    };
+    let before = map.len();
+    map.retain(|_, v| v.get("session_id").and_then(Value::as_str) != Some(session_id));
+    if map.len() != before {
+        let _ = std::fs::write(
+            idx_path,
+            serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default(),
+        );
+    }
+}
+
+fn read_workspace_last_session_in(global_root: &Path, ws: &Path) -> Option<String> {
+    let idx_path = global_root.join("_workspace_last.json");
+    let raw = std::fs::read_to_string(&idx_path).ok()?;
+    let map: serde_json::Map<String, Value> = serde_json::from_str(&raw).ok()?;
+    let key = normalize_workspace_key(ws);
+    map.get(&key)
+        .and_then(|v| v.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn select_fast_fim_model(
@@ -3964,7 +4150,8 @@ fn apply_interrupted_checkpoint_to_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn persist_session_to_disk(
+fn write_session_dir_payload(
+    dir: &Path,
     ws: &Path,
     session_id: &str,
     title: &str,
@@ -3975,10 +4162,7 @@ fn persist_session_to_disk(
     applied_files: &[String],
     backup_ids: &[String],
 ) {
-    let Ok(dir) = session_dir_path(ws, session_id) else {
-        return;
-    };
-    if std::fs::create_dir_all(&dir).is_err() {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let prev_meta = std::fs::read_to_string(dir.join("meta.json"))
@@ -3999,6 +4183,8 @@ fn persist_session_to_disk(
     let effective_title = preserved_custom_title
         .clone()
         .unwrap_or_else(|| title.to_string());
+    let ws_path_str = clean_workspace_display_path(ws);
+    let ws_name_str = workspace_display_name(ws);
     let now = chrono::Utc::now().to_rfc3339();
     let msg_cnt = count_visible_user_turns(messages);
     let meta = json!({
@@ -4006,6 +4192,8 @@ fn persist_session_to_disk(
         "title": effective_title,
         "custom_title": preserved_custom_title,
         "pinned": preserved_pinned,
+        "workspace_path": ws_path_str,
+        "workspace_name": ws_name_str,
         "model": model,
         "updated_at": now,
         "last_prompt_tokens": last_prompt_tokens,
@@ -4022,6 +4210,8 @@ fn persist_session_to_disk(
         title: effective_title,
         custom_title: preserved_custom_title,
         pinned: preserved_pinned,
+        workspace_path: Some(ws_path_str),
+        workspace_name: Some(ws_name_str),
         model: model.to_string(),
         updated_at: now,
         last_prompt_tokens,
@@ -4034,6 +4224,81 @@ fn persist_session_to_disk(
     if let Ok(bytes) = serde_json::to_vec(&full) {
         let _ = std::fs::write(dir.join("history.json"), bytes);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_session_to_disk_with_global(
+    ws: &Path,
+    global_root: Option<&Path>,
+    session_id: &str,
+    title: &str,
+    model: &str,
+    messages: &[llm_client::ChatMessage],
+    usage: &harness_core::models::TokenUsage,
+    last_prompt_tokens: u64,
+    applied_files: &[String],
+    backup_ids: &[String],
+) {
+    let Ok(safe) = safe_session_slug(session_id) else {
+        return;
+    };
+    if let Ok(local_dir) = session_dir_path(ws, session_id) {
+        write_session_dir_payload(
+            &local_dir,
+            ws,
+            session_id,
+            title,
+            model,
+            messages,
+            usage,
+            last_prompt_tokens,
+            applied_files,
+            backup_ids,
+        );
+    }
+    if let Some(gr) = global_root {
+        let global_dir = gr.join(&safe);
+        write_session_dir_payload(
+            &global_dir,
+            ws,
+            session_id,
+            title,
+            model,
+            messages,
+            usage,
+            last_prompt_tokens,
+            applied_files,
+            backup_ids,
+        );
+        record_workspace_last_session_in(gr, ws, session_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_session_to_disk(
+    ws: &Path,
+    session_id: &str,
+    title: &str,
+    model: &str,
+    messages: &[llm_client::ChatMessage],
+    usage: &harness_core::models::TokenUsage,
+    last_prompt_tokens: u64,
+    applied_files: &[String],
+    backup_ids: &[String],
+) {
+    let global_root = global_sessions_root();
+    persist_session_to_disk_with_global(
+        ws,
+        global_root.as_deref(),
+        session_id,
+        title,
+        model,
+        messages,
+        usage,
+        last_prompt_tokens,
+        applied_files,
+        backup_ids,
+    );
 }
 
 fn is_visible_user_message(m: &llm_client::ChatMessage) -> bool {
@@ -4070,41 +4335,151 @@ fn find_raw_message_index_for_visible_user_turn(
     None
 }
 
-fn list_persisted_sessions(ws: &Path) -> Vec<Value> {
-    let root = ws.join("agent-workspace").join("sessions");
-    let mut out: Vec<Value> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&root) else {
-        return out;
+struct SessionsListResult {
+    sessions: Vec<Value>,
+    last_workspace_session_id: Option<String>,
+}
+
+fn scan_sessions_root_into(
+    root: &Path,
+    default_ws: Option<&Path>,
+    current_ws_key: &str,
+    by_id: &mut HashMap<String, Value>,
+) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
     };
     for entry in rd.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
         let mp = entry.path().join("meta.json");
-        if let Ok(raw) = std::fs::read_to_string(&mp) {
-            if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(obj) = v.as_object_mut() {
-                    let sid = obj
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let custom = obj
-                        .get("custom_title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if let Some(ct) = custom {
-                        obj.insert("title".into(), Value::String(ct));
-                    } else if let Some(t) = obj.get("title").and_then(Value::as_str).map(str::to_string) {
-                        obj.insert("title".into(), Value::String(sanitize_session_title(&t, &sid)));
-                    }
-                    if !obj.contains_key("pinned") {
-                        obj.insert("pinned".into(), Value::Bool(false));
-                    }
+        let Ok(raw) = std::fs::read_to_string(&mp) else {
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = v.as_object_mut() else {
+            continue;
+        };
+        let sid = obj
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if sid.is_empty() {
+            continue;
+        }
+        let custom = obj
+            .get("custom_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ct) = custom {
+            obj.insert("title".into(), Value::String(ct));
+        } else if let Some(t) = obj.get("title").and_then(Value::as_str).map(str::to_string) {
+            obj.insert("title".into(), Value::String(sanitize_session_title(&t, &sid)));
+        }
+        if !obj.contains_key("pinned") {
+            obj.insert("pinned".into(), Value::Bool(false));
+        }
+        let ws_path_val = obj
+            .get("workspace_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| default_ws.map(clean_workspace_display_path))
+            .unwrap_or_default();
+        let ws_name_val = obj
+            .get("workspace_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if !ws_path_val.is_empty() {
+                    Some(workspace_display_name(Path::new(&ws_path_val)))
+                } else {
+                    default_ws.map(workspace_display_name)
                 }
-                out.push(v);
+            })
+            .unwrap_or_default();
+        let is_cur = !ws_path_val.is_empty()
+            && normalize_workspace_key(Path::new(&ws_path_val)) == current_ws_key;
+        obj.insert("workspace_path".into(), Value::String(ws_path_val));
+        obj.insert("workspace_name".into(), Value::String(ws_name_val));
+        obj.insert("is_current_workspace".into(), Value::Bool(is_cur));
+
+        let new_ts = obj
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let replace = match by_id.get(&sid) {
+            None => true,
+            Some(prev) => {
+                let prev_ts = prev.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                new_ts.as_str() >= prev_ts
             }
+        };
+        if replace {
+            by_id.insert(sid, v);
         }
     }
+}
+
+fn list_persisted_sessions_with_global(
+    ws: &Path,
+    global_root: Option<&Path>,
+    scope: &str,
+) -> SessionsListResult {
+    let cur_key = normalize_workspace_key(ws);
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+    let local_root = ws.join("agent-workspace").join("sessions");
+    scan_sessions_root_into(&local_root, Some(ws), &cur_key, &mut by_id);
+    if let Some(gr) = global_root {
+        scan_sessions_root_into(gr, None, &cur_key, &mut by_id);
+    }
+
+    // Resolve last active session belonging to THIS workspace (pinned preference: _workspace_last.json -> newest session in ws)
+    let mut last_ws_sid: Option<String> = global_root
+        .and_then(|gr| read_workspace_last_session_in(gr, ws))
+        .filter(|sid| by_id.contains_key(sid));
+    if last_ws_sid.is_none() {
+        last_ws_sid = by_id
+            .values()
+            .filter(|v| {
+                v.get("is_current_workspace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && v.get("message_count").and_then(Value::as_u64).unwrap_or(0) > 0
+            })
+            .max_by(|a, b| {
+                let ta = a.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                let tb = b.get("updated_at").and_then(Value::as_str).unwrap_or("");
+                ta.cmp(tb)
+            })
+            .and_then(|v| v.get("session_id").and_then(Value::as_str))
+            .map(str::to_string);
+    }
+
+    let mut out: Vec<Value> = by_id
+        .into_values()
+        .filter(|v| {
+            if scope == "workspace" {
+                v.get("is_current_workspace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            } else {
+                true
+            }
+        })
+        .collect();
+
     out.sort_by(|a, b| {
         let pa = a.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         let pb = b.get("pinned").and_then(Value::as_bool).unwrap_or(false);
@@ -4114,14 +4489,96 @@ fn list_persisted_sessions(ws: &Path) -> Vec<Value> {
             tb.cmp(ta)
         })
     });
-    out.truncate(80);
-    out
+    out.truncate(150);
+    SessionsListResult {
+        sessions: out,
+        last_workspace_session_id: last_ws_sid,
+    }
 }
 
-fn load_persisted_session(ws: &Path, session_id: &str) -> Result<PersistedSessionFile, String> {
-    let hp = session_dir_path(ws, session_id)?.join("history.json");
-    let raw = std::fs::read_to_string(&hp).map_err(|e| format!("failed to load session: {e}"))?;
-    serde_json::from_str(&raw).map_err(|e| format!("corrupt session history: {e}"))
+fn load_persisted_session_with_global(
+    ws: &Path,
+    global_root: Option<&Path>,
+    session_id: &str,
+) -> Result<PersistedSessionFile, String> {
+    let safe = safe_session_slug(session_id)?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(gr) = global_root {
+        candidates.push(gr.join(&safe).join("history.json"));
+    }
+    if let Ok(local_dir) = session_dir_path(ws, session_id) {
+        candidates.push(local_dir.join("history.json"));
+    }
+    let mut last_err = String::from("session not found");
+    for hp in candidates {
+        if !hp.is_file() {
+            continue;
+        }
+        match std::fs::read_to_string(&hp) {
+            Ok(raw) => {
+                return serde_json::from_str(&raw)
+                    .map_err(|e| format!("corrupt session history: {e}"));
+            }
+            Err(e) => last_err = format!("failed to load session: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+fn mutate_persisted_session_dirs<F: FnMut(&Path)>(
+    ws: &Path,
+    global_root: Option<&Path>,
+    session_id: &str,
+    mut f: F,
+) -> Result<(), String> {
+    let safe = safe_session_slug(session_id)?;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(gr) = global_root {
+        let gd = gr.join(&safe);
+        if gd.is_dir() {
+            // If this global session came from another workspace, also keep that workspace copy in sync
+            if let Ok(raw) = std::fs::read_to_string(gd.join("meta.json")) {
+                if let Ok(mv) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(orig_ws) = mv.get("workspace_path").and_then(Value::as_str) {
+                        let od = PathBuf::from(orig_ws)
+                            .join("agent-workspace")
+                            .join("sessions")
+                            .join(&safe);
+                        if od.is_dir() && !dirs.contains(&od) {
+                            dirs.push(od);
+                        }
+                    }
+                }
+            }
+            dirs.push(gd);
+        }
+    }
+    if let Ok(ld) = session_dir_path(ws, session_id) {
+        if ld.is_dir() && !dirs.contains(&ld) {
+            dirs.push(ld);
+        }
+    }
+    for d in dirs {
+        f(&d);
+    }
+    Ok(())
+}
+
+fn delete_persisted_session_with_global(
+    ws: &Path,
+    global_root: Option<&Path>,
+    session_id: &str,
+) -> Result<bool, String> {
+    let mut removed = false;
+    mutate_persisted_session_dirs(ws, global_root, session_id, |dir| {
+        if dir.exists() && std::fs::remove_dir_all(dir).is_ok() {
+            removed = true;
+        }
+    })?;
+    if let Some(gr) = global_root {
+        remove_session_from_workspace_last_in(gr, session_id);
+    }
+    Ok(removed)
 }
 
 /// R-17 / U-13: Reconstructs full UI display messages from persisted raw LLM history,
@@ -5071,21 +5528,30 @@ mod tests {
             .unwrap();
         assert_eq!(health["ok"], true);
 
-        // 5. v1.5.3: prompt_delivery_mode config + early-cancel tombstone + steer_run when idle
+        // 5. v1.5.3/v1.5.4: prompt_delivery_mode + sticky active_model/active_effort + early-cancel tombstone + steer_run when idle
         let upd = dispatch_tool(
             &ctx,
             "set_runtime_config",
-            json!({ "prompt_delivery_mode": "direct" }),
+            json!({
+                "prompt_delivery_mode": "direct",
+                "active_model": "z-ai/glm-5.3-flash",
+                "active_effort": "medium"
+            }),
             None,
             None,
         )
         .await
         .unwrap();
         assert_eq!(upd["system"]["prompt_delivery_mode"], "direct");
+        assert_eq!(upd["system"]["active_model"], "z-ai/glm-5.3-flash");
+        assert_eq!(upd["system"]["active_effort"], "medium");
         let caps = dispatch_tool(&ctx, "list_capabilities", json!({}), None, None)
             .await
             .unwrap();
         assert_eq!(caps["prompt_delivery_mode"], "direct");
+        assert_eq!(caps["active_model"], "z-ai/glm-5.3-flash");
+        assert_eq!(caps["active_effort"], "medium");
+        assert!(caps["config_root"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
 
         let early = dispatch_tool(
             &ctx,
@@ -5163,5 +5629,75 @@ mod tests {
             "Mid-edit cancellation must instruct LLM to abandon the cancelled request: {}",
             last_msg.content
         );
+    }
+
+    #[test]
+    fn v154_global_history_and_per_workspace_auto_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_dir = tmp.path().join("global_sessions");
+        let ws_alpha = tmp.path().join("project_alpha");
+        let ws_beta = tmp.path().join("project_beta");
+        std::fs::create_dir_all(&ws_alpha).unwrap();
+        std::fs::create_dir_all(&ws_beta).unwrap();
+
+        // Save 1 conversation in project_alpha and 1 conversation in project_beta into shared global store
+        persist_session_to_disk_with_global(
+            &ws_alpha,
+            Some(&global_dir),
+            "sess_alpha_1",
+            "Refactor Alpha API",
+            "deepseek/test",
+            &[ChatMessage::user("Refactor Alpha API"), ChatMessage::assistant("Done Alpha.")],
+            &TokenUsage::default(),
+            800,
+            &[],
+            &[],
+        );
+        persist_session_to_disk_with_global(
+            &ws_beta,
+            Some(&global_dir),
+            "sess_beta_1",
+            "Fix Beta Parser",
+            "deepseek/test",
+            &[ChatMessage::user("Fix Beta Parser"), ChatMessage::assistant("Done Beta.")],
+            &TokenUsage::default(),
+            900,
+            &[],
+            &[],
+        );
+
+        // Switching into project_beta sees BOTH conversations globally AND auto-resumes sess_beta_1!
+        let beta_all = list_persisted_sessions_with_global(&ws_beta, Some(&global_dir), "all");
+        assert_eq!(beta_all.sessions.len(), 2, "Global history must keep sessions across workspaces");
+        assert_eq!(
+            beta_all.last_workspace_session_id.as_deref(),
+            Some("sess_beta_1"),
+            "Opening project_beta must auto-resume project_beta's last session"
+        );
+        let alpha_entry = beta_all
+            .sessions
+            .iter()
+            .find(|v| v["session_id"] == "sess_alpha_1")
+            .expect("Alpha session must be visible from Beta");
+        assert_eq!(alpha_entry["is_current_workspace"], false);
+        assert_eq!(alpha_entry["workspace_name"], "project_alpha");
+
+        // Workspace-only filter inside project_beta returns only project_beta's session
+        let beta_only = list_persisted_sessions_with_global(&ws_beta, Some(&global_dir), "workspace");
+        assert_eq!(beta_only.sessions.len(), 1);
+        assert_eq!(beta_only.sessions[0]["session_id"], "sess_beta_1");
+
+        // Switching back to project_alpha auto-resumes sess_alpha_1 AND can still load sess_beta_1 cross-workspace!
+        let alpha_all = list_persisted_sessions_with_global(&ws_alpha, Some(&global_dir), "all");
+        assert_eq!(alpha_all.last_workspace_session_id.as_deref(), Some("sess_alpha_1"));
+        let cross_loaded = load_persisted_session_with_global(&ws_alpha, Some(&global_dir), "sess_beta_1")
+            .expect("Must load cross-workspace session cleanly from global store");
+        assert_eq!(cross_loaded.title, "Fix Beta Parser");
+
+        // Deleting sess_alpha_1 cleans _workspace_last.json and removes it globally
+        assert!(delete_persisted_session_with_global(&ws_alpha, Some(&global_dir), "sess_alpha_1").unwrap());
+        let alpha_after = list_persisted_sessions_with_global(&ws_alpha, Some(&global_dir), "all");
+        assert_eq!(alpha_after.last_workspace_session_id, None);
+        assert_eq!(alpha_after.sessions.len(), 1);
     }
 }

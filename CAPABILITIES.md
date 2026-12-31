@@ -1,4 +1,4 @@
-# Reef v1.5.3 Capabilities Matrix
+# Reef v1.5.4 Capabilities Matrix
 
 ## 1. Coding, Zero-Token Indexing & Interactive Hunk Review
 - **Zero-Token Local Incremental Codebase Index (`code_search`, `symbol_search`):** Pure-Rust `SymbolSpan + CamelCase/snake_case BM25 + Import/Caller Graph` persisted incrementally at `<workspace>/.reef/index/` (`0` API tokens, `< 10 ms` warm queries) plus automatic `[Definition Hint]` headers in `grep_search`.
