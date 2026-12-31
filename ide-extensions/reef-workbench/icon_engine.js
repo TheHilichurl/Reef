@@ -565,10 +565,14 @@ function syncAllAppIcons({
 
     if (process.platform === "win32") {
       const icoForShortcut = versionedIcoPath || path.join(repoRoot, "assets", "reef-icon.ico");
-      const cmdPath = path.join(repoRoot, "Launch-Reef.cmd");
+      const installedGuiExe = path.join(repoRoot, "Reef.exe");
+      const isInstalledApp = fs.existsSync(installedGuiExe);
+      const targetExe = isInstalledApp ? installedGuiExe : path.join(repoRoot, "Launch-Reef.cmd");
+      const winStyle = isInstalledApp ? 1 : 7;
       const repoLnkPath = path.join(repoRoot, "Launch-Reef.lnk");
       const deskDir = resolveWindowsDesktopDir();
-      desktopLnkPath = path.join(deskDir, `${brand.BRAND.name}.lnk`);
+      const deskLnkName = isInstalledApp ? `${brand.BRAND.name} IDE.lnk` : `${brand.BRAND.name}.lnk`;
+      desktopLnkPath = path.join(deskDir, deskLnkName);
       const escPs = (s) => String(s || "").replace(/'/g, "''");
 
       const rgb = brand.hexToRgb(theme.accent) || [37, 99, 235];
@@ -578,15 +582,18 @@ function syncAllAppIcons({
         `$ErrorActionPreference = 'SilentlyContinue'`,
         `$ws = New-Object -ComObject WScript.Shell`,
         `$realDesk = [Environment]::GetFolderPath('Desktop')`,
-        `$deskLnk = Join-Path $realDesk '${escPs(brand.BRAND.name)}.lnk'`,
-        `$targets = @('${escPs(repoLnkPath)}')`,
+        `$realStart = [Environment]::GetFolderPath('Programs')`,
+        `$deskLnk = Join-Path $realDesk '${escPs(deskLnkName)}'`,
+        `$startLnk = Join-Path $realStart '${escPs(brand.BRAND.name)} IDE.lnk'`,
+        isInstalledApp ? `$targets = @()` : `$targets = @('${escPs(repoLnkPath)}')`,
         syncDesktopShortcut ? `$targets += $deskLnk` : ``,
+        syncDesktopShortcut && isInstalledApp ? `if (Test-Path $startLnk) { $targets += $startLnk }` : ``,
         `foreach ($lp in $targets) {`,
         `  $lnk = $ws.CreateShortcut($lp)`,
-        `  $lnk.TargetPath = '${escPs(cmdPath)}'`,
+        `  $lnk.TargetPath = '${escPs(targetExe)}'`,
         `  $lnk.WorkingDirectory = '${escPs(repoRoot)}'`,
         `  $lnk.IconLocation = '${escPs(icoForShortcut)},0'`,
-        `  $lnk.WindowStyle = 7`,
+        `  $lnk.WindowStyle = ${winStyle}`,
         `  $lnk.Description = '${escPs(desc)}'`,
         `  $lnk.Save()`,
         `}`,
@@ -595,7 +602,7 @@ function syncAllAppIcons({
         syncDesktopShortcut
           ? `[ReefShellSync]::SHChangeNotify(0x00002000, 0x0005, $deskLnk, [IntPtr]::Zero); [ReefShellSync]::SHChangeNotify(0x00001000, 0x0005, $realDesk, [IntPtr]::Zero)`
           : ``,
-        `[ReefShellSync]::SHChangeNotify(0x00002000, 0x0005, '${escPs(repoLnkPath)}', [IntPtr]::Zero)`,
+        !isInstalledApp ? `[ReefShellSync]::SHChangeNotify(0x00002000, 0x0005, '${escPs(repoLnkPath)}', [IntPtr]::Zero)` : ``,
         `[ReefShellSync]::SHChangeNotify(0x08000000, 0x0000, $null, [IntPtr]::Zero)`,
       ]
         .filter(Boolean)

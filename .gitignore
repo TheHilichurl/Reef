@@ -5,6 +5,7 @@
 dist/
 ide-runtime/
 node_modules/
+scripts/tools/
 
 # Local runtime state & personal configs (seeded from config/*.default.* on first run)
 .reef/

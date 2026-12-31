@@ -3,12 +3,13 @@
     Packages a clean, standalone Windows x64 distribution of Reef IDE (ZIP and/or 1-click Setup .exe).
 .DESCRIPTION
     Assembles a sanitized staging directory (Reef.exe zero-flash GUI launcher, bin\reef.exe daemon,
-    ide-runtime with synced reef-workbench & reef-theme-pack, native OCR\ReefOCR.exe + models + DLLs,
-    offline STT\models\whisper-small, clean default configs, recipes, and assets).
+    ide-runtime\Reef.exe with stamped Reef PE icon + FileDescription="Reef", synced reef-workbench &
+    reef-theme-pack, native OCR\ReefOCR.exe + models + DLLs, offline STT\models\whisper-small,
+    clean default configs, recipes, and canonical rounded-square Reef assets).
     Zero personal settings, zero secrets, zero workspace paths.
 #>
 param(
-    [string]$Version = "1.5.2",
+    [string]$Version = "1.5.3",
     [switch]$SkipBuild,
     [switch]$SkipZip,
     [switch]$BuildInstaller
@@ -18,6 +19,33 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
+    # Ensure canonical rounded-square Obsidian Blue app icon is generated cleanly (without touching host Desktop)
+    $canonIconNode = @'
+const fs = require('fs');
+const path = require('path');
+const root = process.argv[2] || process.cwd();
+const brand = require(path.join(root, 'ide-extensions', 'reef-workbench', 'brand.js'));
+const iconEngine = require(path.join(root, 'ide-extensions', 'reef-workbench', 'icon_engine.js'));
+const theme = brand.resolveTheme('obsidian', '');
+const ico = iconEngine.buildIcoBuffer(theme, [16, 32, 48, 64, 256]);
+const png256 = iconEngine.encodePng(256, 256, iconEngine.rasterizeReefCoralRgba(theme, 256));
+const png150 = iconEngine.encodePng(150, 150, iconEngine.rasterizeReefCoralRgba(theme, 150));
+const png70 = iconEngine.encodePng(70, 70, iconEngine.rasterizeReefCoralRgba(theme, 70));
+const svg = brand.buildAppIconSvg(theme, 256);
+fs.writeFileSync(path.join(root, 'assets', 'reef-icon.ico'), ico);
+fs.writeFileSync(path.join(root, 'assets', 'reef-icon.png'), png256);
+fs.writeFileSync(path.join(root, 'assets', 'reef-icon.svg'), svg);
+const win32Dir = path.join(root, 'ide-runtime', 'resources', 'app', 'resources', 'win32');
+if (fs.existsSync(win32Dir)) {
+  fs.writeFileSync(path.join(win32Dir, 'code.ico'), ico);
+  fs.writeFileSync(path.join(win32Dir, 'code_150x150.png'), png150);
+  fs.writeFileSync(path.join(win32Dir, 'code_70x70.png'), png70);
+}
+console.log('CANON_ICON_OK=' + ico.length);
+'@
+    $canonIconNode | node - $RepoRoot
+    if ($LASTEXITCODE -ne 0) { throw "Failed to generate canonical rounded-square Reef icon" }
+
     if (-not $SkipBuild) {
         Write-Output "[1/5] Building release reef.exe & reef-ide.exe..."
         $relExe = Join-Path $RepoRoot "target\release\reef.exe"
@@ -42,6 +70,14 @@ try {
     $reefGuiExe = Join-Path $RepoRoot "target\release\reef-ide.exe"
     if (-not (Test-Path $reefExe)) { throw "Missing $reefExe" }
     if (-not (Test-Path $reefGuiExe)) { throw "Missing $reefGuiExe" }
+
+    # Ensure rcedit-x64.exe is present so both ide-runtime\Reef.exe and Reef.exe carry Reef icon + metadata
+    $rcedit = Join-Path $RepoRoot "scripts\tools\rcedit-x64.exe"
+    if (-not (Test-Path $rcedit)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $rcedit) | Out-Null
+        curl.exe -L --fail --retry 3 --silent --show-error -o $rcedit "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to fetch rcedit-x64.exe" }
+    }
 
     Write-Output "[2/5] Syncing built-in extensions & Reefy workbench overlay into ide-runtime..."
     $extRoot = Join-Path $RepoRoot "ide-runtime\resources\app\extensions"
@@ -68,8 +104,23 @@ try {
         (Join-Path $stage "assets"),
         (Join-Path $stage "ide-extensions") | Out-Null
 
+    $iconIco = Join-Path $RepoRoot "assets\reef-icon.ico"
+    $iconPng = Join-Path $RepoRoot "assets\reef-icon.png"
+
     Copy-Item -Force $reefGuiExe (Join-Path $stage "Reef.exe")
     Copy-Item -Force $reefExe (Join-Path $stage "bin\reef.exe")
+    # Stamp GUI launcher Reef.exe metadata so Task Manager / Properties match Reef IDE cleanly
+    & $rcedit (Join-Path $stage "Reef.exe") `
+        --set-icon $iconIco `
+        --set-version-string FileDescription "Reef IDE" `
+        --set-version-string ProductName "Reef IDE" `
+        --set-version-string CompanyName "Reef" `
+        --set-version-string InternalName "Reef" `
+        --set-version-string OriginalFilename "Reef.exe" `
+        --set-file-version "$Version.0" `
+        --set-product-version "$Version.0"
+    if ($LASTEXITCODE -ne 0) { throw "rcedit failed on staged Reef.exe" }
+
     Copy-Item -Force (Join-Path $RepoRoot "Launch-Reef.cmd") (Join-Path $stage "Launch-Reef.cmd")
     Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $stage "README.md")
     Copy-Item -Recurse -Force (Join-Path $RepoRoot "assets\*") (Join-Path $stage "assets\")
@@ -113,8 +164,204 @@ try {
     & robocopy @robocopyArgs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy ide-runtime failed with exit code $LASTEXITCODE" }
 
-    # Create clean empty portable data/ skeleton + default settings.json (zero personal machineid/WebStorage/history)
+    # Rename Electron host VSCodium.exe -> Reef.exe and stamp PE icon + Task Manager FileDescription="Reef"!
+    $stagedVscExe = Join-Path $rtStage "VSCodium.exe"
+    $stagedHostExe = Join-Path $rtStage "Reef.exe"
+    if (Test-Path $stagedVscExe) {
+        if (Test-Path $stagedHostExe) { Remove-Item -Force $stagedHostExe }
+        Move-Item -Force $stagedVscExe $stagedHostExe
+    }
+    if (-not (Test-Path $stagedHostExe)) { throw "Missing Electron host exe in $rtStage" }
+    & $rcedit $stagedHostExe `
+        --set-icon $iconIco `
+        --set-version-string FileDescription "Reef" `
+        --set-version-string ProductName "Reef" `
+        --set-version-string CompanyName "Reef" `
+        --set-version-string InternalName "Reef" `
+        --set-version-string OriginalFilename "Reef.exe" `
+        --set-file-version "$Version.0" `
+        --set-product-version "$Version.0"
+    if ($LASTEXITCODE -ne 0) { throw "rcedit failed on staged ide-runtime\Reef.exe" }
+
+    # Rebrand VisualElementsManifest.xml & product.json win32 AppUserModelId/ShellName cleanly
+    $stagedOldXml = Join-Path $rtStage "VSCodium.VisualElementsManifest.xml"
+    if (Test-Path $stagedOldXml) { Remove-Item -Force $stagedOldXml }
+    @"
+<Application xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+	<VisualElements
+		BackgroundColor="#0e1015"
+		ShowNameOnSquare150x150Logo="on"
+		Square150x150Logo="resources\app\resources\win32\code_150x150.png"
+		Square70x70Logo="resources\app\resources\win32\code_70x70.png"
+		ForegroundText="light"
+		ShortDisplayName="Reef" />
+</Application>
+"@ | Set-Content -Path (Join-Path $rtStage "Reef.VisualElementsManifest.xml") -Encoding UTF8
+
+    $stagedProd = Join-Path $rtStage "resources\app\product.json"
+    if (Test-Path $stagedProd) {
+        $prod = Get-Content $stagedProd -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prod.nameShort = "Reef"
+        $prod.nameLong = "Reef"
+        $prod.applicationName = "reef"
+        $prod.dataFolderName = ".reef"
+        $prod.urlProtocol = "reef"
+        $prod.win32DirName = "Reef"
+        $prod.win32NameVersion = "Reef"
+        $prod.win32AppUserModelId = "Reef.IDE"
+        $prod.win32MutexName = "reef"
+        $prod.win32RegValueName = "Reef"
+        $prod.win32ShellNameShort = "Reef"
+        [IO.File]::WriteAllText($stagedProd, ($prod | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    }
+
+    # Write latest native Electron Taskbar Icon + AppUserModelId + Reefy Bridge hook directly into staged runtime
+    $hookJs = @'
+// Reef Native Electron Live RGB Taskbar Icon + Reefy Workbench Bridge Hook
+import { app, BrowserWindow, nativeImage } from "electron";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rtRoot = path.resolve(__dirname, "..", "..", "..");
+const dataDir = path.join(rtRoot, "data");
+const signalPath = path.join(dataDir, "reef-icon-signal.json");
+const reefyBridgePath = path.join(dataDir, "reefy-bridge.json");
+const fallbackIco = path.join(dataDir, "reef-app.ico");
+const fallbackPng = path.join(dataDir, "reef-app.png");
+const win32CodeIco = path.resolve(__dirname, "..", "resources", "win32", "code.ico");
+const appAssetIco = path.resolve(rtRoot, "..", "assets", "reef-icon.ico");
+const appAssetPng = path.resolve(rtRoot, "..", "assets", "reef-icon.png");
+
+try {
+  if (process.platform === "win32" && typeof app.setAppUserModelId === "function") {
+    app.setAppUserModelId("Reef.IDE");
+  }
+} catch {}
+
+function resolveIconCandidates() {
+  const out = [];
+  try {
+    if (fs.existsSync(signalPath)) {
+      const sig = JSON.parse(fs.readFileSync(signalPath, "utf8"));
+      if (sig && sig.icoPath && fs.existsSync(sig.icoPath)) out.push(sig.icoPath);
+      if (sig && sig.pngPath && fs.existsSync(sig.pngPath)) out.push(sig.pngPath);
+    }
+  } catch {}
+  for (const p of [fallbackIco, fallbackPng, win32CodeIco, appAssetIco, appAssetPng]) {
+    if (p && fs.existsSync(p) && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+function applyIconToWin(win) {
+  if (!win || win.isDestroyed()) return;
+  const cands = resolveIconCandidates();
+  for (const p of cands) {
+    try {
+      const img = nativeImage.createFromPath(p);
+      if (img && !img.isEmpty()) {
+        win.setIcon(img);
+        return;
+      }
+      if (p.toLowerCase().endsWith(".ico")) {
+        win.setIcon(p);
+        return;
+      }
+    } catch {}
+  }
+}
+
+function readReefyBridge() {
+  try {
+    if (!fs.existsSync(reefyBridgePath)) return null;
+    const obj = JSON.parse(fs.readFileSync(reefyBridgePath, "utf8"));
+    if (obj && Number(obj.port) > 0 && obj.token) return obj;
+  } catch {}
+  return null;
+}
+
+function pushReefyBridgeToWin(win) {
+  if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
+  const info = readReefyBridge();
+  if (!info) return;
+  const port = Number(info.port);
+  const tok = JSON.stringify(String(info.token));
+  win.webContents
+    .executeJavaScript(`window.__reefyConnect && window.__reefyConnect(${port}, ${tok});`, true)
+    .catch(() => {});
+}
+
+function applyAllIcons() {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) applyIconToWin(win);
+  } catch {}
+}
+
+function pushBridgeAll() {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) pushReefyBridgeToWin(win);
+  } catch {}
+}
+
+app.on("browser-window-created", (_ev, win) => {
+  applyIconToWin(win);
+  win.once("ready-to-show", () => {
+    applyIconToWin(win);
+    pushReefyBridgeToWin(win);
+  });
+  win.webContents.on("did-finish-load", () => {
+    setTimeout(() => pushReefyBridgeToWin(win), 400);
+    setTimeout(() => pushReefyBridgeToWin(win), 1800);
+  });
+  setTimeout(() => applyIconToWin(win), 600);
+  setTimeout(() => applyIconToWin(win), 1800);
+});
+
+let lastSigKey = "";
+let lastBridgeKey = "";
+function checkSignals() {
+  try {
+    if (fs.existsSync(signalPath)) {
+      const raw = fs.readFileSync(signalPath, "utf8");
+      if (raw && raw !== lastSigKey) {
+        lastSigKey = raw;
+        applyAllIcons();
+      }
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(reefyBridgePath)) {
+      const rawB = fs.readFileSync(reefyBridgePath, "utf8");
+      if (rawB && rawB !== lastBridgeKey) {
+        lastBridgeKey = rawB;
+        pushBridgeAll();
+      }
+    }
+  } catch {}
+}
+
+try {
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.watch(dataDir, (_evt, fname) => {
+    const f = String(fname || "");
+    if (f.includes("reef-icon-signal") || f.includes("reefy-bridge")) {
+      setTimeout(checkSignals, 30);
+    }
+  });
+} catch {}
+setInterval(checkSignals, 500).unref();
+'@
+    $stagedHookPath = Join-Path $rtStage "resources\app\out\reef-icon-hook.mjs"
+    if (Test-Path (Split-Path -Parent $stagedHookPath)) {
+        [IO.File]::WriteAllText($stagedHookPath, $hookJs, [Text.UTF8Encoding]::new($false))
+    }
+
+    # Create clean portable data/ skeleton + canonical rounded-square reef-app.ico/png + neutral default settings.json
     New-Item -ItemType Directory -Force -Path (Join-Path $rtStage "data\extensions") | Out-Null
+    Copy-Item -Force $iconIco (Join-Path $rtStage "data\reef-app.ico")
+    Copy-Item -Force $iconPng (Join-Path $rtStage "data\reef-app.png")
     $stagedSettings = Join-Path $rtStage "data\user-data\User\settings.json"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stagedSettings) | Out-Null
     $cleanSettings = [ordered]@{

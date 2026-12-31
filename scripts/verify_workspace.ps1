@@ -14,7 +14,7 @@ try {
     node scripts\test_ide_workbench.mjs
     if ($LASTEXITCODE -ne 0) { throw "test_ide_workbench.mjs failed" }
 
-    Write-Output "[3/3] Checking Reef 1.5.2 CLI health..."
+    Write-Output "[3/3] Checking Reef 1.5.3 CLI health..."
     $env:REEF_WORKSPACE = $RepoRoot
     cargo run -q -p desktop-app --bin reef -- health | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "desktop-app health check failed" }

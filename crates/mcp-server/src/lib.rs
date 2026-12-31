@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -58,7 +59,13 @@ pub struct McpServerContext {
     pub engine: RwLock<Arc<AgentEngine>>,
     pub vault: CredentialVault,
     pub sessions: Mutex<HashMap<String, LiveSessionState>>,
-    pub active_cancels: Mutex<HashMap<String, CancellationToken>>,
+    pub run_seq: AtomicU64,
+    pub active_cancels: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    /// Early-cancel tombstones: if `cancel_job` arrives milliseconds before `agent_run` inserts
+    /// its CancellationToken, `agent_run` consumes this tombstone and aborts immediately.
+    pub pending_cancels: Mutex<HashMap<String, std::time::Instant>>,
+    /// Per-session live steering queues for mid-turn prompt injection without forgetting current work.
+    pub active_steers: Mutex<HashMap<String, Arc<std::sync::Mutex<std::collections::VecDeque<agent_engine::SteerMessage>>>>>,
     pub global_events: tokio::sync::broadcast::Sender<agent_engine::AgentEvent>,
 }
 
@@ -90,7 +97,10 @@ impl McpServerContext {
             engine: RwLock::new(engine),
             vault,
             sessions: Mutex::new(HashMap::new()),
+            run_seq: AtomicU64::new(1),
             active_cancels: Mutex::new(HashMap::new()),
+            pending_cancels: Mutex::new(HashMap::new()),
+            active_steers: Mutex::new(HashMap::new()),
             global_events,
         })
     }
@@ -357,6 +367,21 @@ fn tool_catalog() -> Value {
                     "type": "object",
                     "properties": { "session_id": { "type": "string" } },
                     "required": ["session_id"]
+                }
+            },
+            {
+                "name": "steer_run",
+                "description": "Inject a live follow-up user prompt into an actively running session without aborting or forgetting its ongoing task.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "queue_item_id": { "type": "string" },
+                        "read_files": { "type": "array", "items": { "type": "string" } },
+                        "images": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["session_id", "prompt"]
                 }
             },
             {
@@ -837,6 +862,17 @@ pub async fn dispatch_tool(
     session_ws: Option<&PathBuf>,
     notify_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<Value, (i64, String)> {
+    dispatch_tool_with_cancel(ctx, name, args, session_ws, notify_tx, None).await
+}
+
+pub async fn dispatch_tool_with_cancel(
+    ctx: &Arc<McpServerContext>,
+    name: &str,
+    args: Value,
+    session_ws: Option<&PathBuf>,
+    notify_tx: Option<mpsc::UnboundedSender<String>>,
+    conn_cancel: Option<CancellationToken>,
+) -> Result<Value, (i64, String)> {
     let ws = resolve_ws(ctx, &args, session_ws);
     match name {
         "list_capabilities" => {
@@ -917,6 +953,7 @@ pub async fn dispatch_tool(
                 "no_cache_compact_tokens": runtime.system.no_cache_compact_tokens,
                 "daily_budget_usd": runtime.system.daily_budget_usd,
                 "stt_language": runtime.system.stt_language,
+                "prompt_delivery_mode": runtime.system.prompt_delivery_mode,
                 "notify_on_complete": runtime.system.notify_on_complete,
                 "notify_sound": runtime.system.notify_sound,
                 "image_model": runtime.system.image_model,
@@ -1285,6 +1322,12 @@ pub async fn dispatch_tool(
                     runtime.system.stt_language = clean;
                 }
             }
+            if let Some(v) = args.get("prompt_delivery_mode").and_then(Value::as_str) {
+                let clean = v.trim().to_ascii_lowercase();
+                if matches!(clean.as_str(), "queue" | "direct") {
+                    runtime.system.prompt_delivery_mode = clean;
+                }
+            }
             if let Some(v) = args.get("notify_on_complete").and_then(Value::as_bool) {
                 runtime.system.notify_on_complete = v;
             }
@@ -1512,11 +1555,37 @@ pub async fn dispatch_tool(
             };
 
             let engine = ctx.current_engine().await;
-            let cancel = CancellationToken::new();
-            ctx.active_cancels
+            let cancel = conn_cancel
+                .as_ref()
+                .map(|c| c.child_token())
+                .unwrap_or_else(CancellationToken::new);
+            // Consume any early-cancel tombstone issued milliseconds before agent_run registered
+            {
+                let mut pend = ctx.pending_cancels.lock().await;
+                if let Some(ts) = pend.remove(&session_id) {
+                    if ts.elapsed() < std::time::Duration::from_secs(6) {
+                        cancel.cancel();
+                    }
+                }
+                pend.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(10));
+            }
+            let my_run_seq = ctx.run_seq.fetch_add(1, Ordering::SeqCst);
+            let steer_queue = Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::<agent_engine::SteerMessage>::new(),
+            ));
+            {
+                let mut ac = ctx.active_cancels.lock().await;
+                if let Some((_prev_seq, prev_tok)) =
+                    ac.insert(session_id.clone(), (my_run_seq, cancel.clone()))
+                {
+                    // Ensure any previous winding-down run on the same session aborts immediately.
+                    prev_tok.cancel();
+                }
+            }
+            ctx.active_steers
                 .lock()
                 .await
-                .insert(session_id.clone(), cancel.clone());
+                .insert(session_id.clone(), Arc::clone(&steer_queue));
 
             let forwarder = if let Some(tx) = notify_tx {
                 let mut rx = engine.subscribe();
@@ -1539,6 +1608,7 @@ pub async fn dispatch_tool(
                             | agent_engine::AgentEvent::WidgetRendered { job_id, .. }
                             | agent_engine::AgentEvent::AgentMessage { job_id, .. }
                             | agent_engine::AgentEvent::MascotAction { job_id, .. }
+                            | agent_engine::AgentEvent::SteeringApplied { job_id, .. }
                             | agent_engine::AgentEvent::JobCompleted { job_id, .. }
                             | agent_engine::AgentEvent::JobFailed { job_id, .. } => Some(job_id.as_str()),
                             agent_engine::AgentEvent::ScheduleTriggered { .. } => None,
@@ -1664,9 +1734,28 @@ pub async fn dispatch_tool(
                 agent_engine::LiveTurnCheckpoint::default(),
             ));
             req.live_checkpoint = Some(Arc::clone(&live_cp));
+            req.steer_queue = Some(Arc::clone(&steer_queue));
 
             let res = engine.run(req, cancel).await;
-            ctx.active_cancels.lock().await.remove(&session_id);
+            let is_superseded = {
+                let mut ac = ctx.active_cancels.lock().await;
+                match ac.get(&session_id) {
+                    Some((cur_seq, _)) if *cur_seq == my_run_seq => {
+                        ac.remove(&session_id);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            };
+            {
+                let mut st_map = ctx.active_steers.lock().await;
+                if let Some(cur) = st_map.get(&session_id) {
+                    if Arc::ptr_eq(cur, &steer_queue) {
+                        st_map.remove(&session_id);
+                    }
+                }
+            }
             if let Some(h) = forwarder {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(80), h).await;
             }
@@ -1675,86 +1764,67 @@ pub async fn dispatch_tool(
                 Ok(r) => r,
                 Err(err) => {
                     let snap = live_cp.lock().map(|g| g.clone()).unwrap_or_default();
-                    if !snap.messages.is_empty() {
-                        let mut partial_msgs = snap.messages.clone();
-                        llm_client::enforce_message_history_invariants(&mut partial_msgs);
-                        let is_cancel = matches!(
-                            err,
-                            agent_engine::EngineError::Llm(llm_client::LlmError::Cancelled)
-                        );
-                        let note = if is_cancel {
-                            "[Turn stopped by user. Completed steps and file edits above were saved.]"
-                                .to_string()
-                        } else {
-                            format!(
-                                "[Turn interrupted: {err}. Completed steps and file edits above were saved.]"
-                            )
-                        };
-                        let last_is_assistant_text = partial_msgs
-                            .last()
-                            .map(|m| {
-                                m.role == llm_client::ChatRole::Assistant && m.tool_calls.is_empty()
-                            })
-                            .unwrap_or(false);
-                        if !last_is_assistant_text {
-                            partial_msgs.push(llm_client::ChatMessage::assistant(note));
-                        }
-                        let title_seed = partial_msgs
-                            .iter()
-                            .find(|m| {
-                                matches!(m.role, llm_client::ChatRole::User)
-                                    && !m.content.trim().is_empty()
-                            })
-                            .map(|m| sanitize_session_title(&m.content, &session_id))
-                            .unwrap_or_else(|| session_id.clone());
-                        let (pm, pu, pf, pb, pt) = {
+                    let is_cancel = matches!(
+                        err,
+                        agent_engine::EngineError::Llm(llm_client::LlmError::Cancelled)
+                    );
+                    if !is_superseded && !snap.messages.is_empty() {
+                        let should_persist = {
                             let mut guard = ctx.sessions.lock().await;
                             let st = guard.entry(session_id.clone()).or_default();
-                            st.messages = partial_msgs;
-                            st.total_usage.accumulate(&snap.usage);
-                            st.last_prompt_tokens = snap.last_prompt_tokens;
-                            st.compactions += snap.compactions_performed;
-                            if !snap.seen_reads.is_empty() {
-                                st.seen_reads = snap.seen_reads.clone();
-                            }
-                            if !snap.plan_steps.is_empty() {
-                                st.plan_steps = snap.plan_steps.clone();
-                            }
-                            st.cumulative_turns = st
-                                .cumulative_turns
-                                .saturating_add(snap.tool_turns.max(1));
-                            if snap.frozen_workspace_block.is_some() {
-                                st.frozen_workspace_block = snap.frozen_workspace_block.clone();
-                            }
-                            for f in &snap.applied_files {
-                                if !st.applied_files.contains(f) {
-                                    st.applied_files.push(f.clone());
-                                }
-                            }
-                            for b in &snap.backup_ids {
-                                if !st.backup_ids.contains(b) {
-                                    st.backup_ids.push(b.clone());
-                                }
-                            }
-                            (
-                                st.messages.clone(),
-                                st.total_usage.clone(),
-                                st.applied_files.clone(),
-                                st.backup_ids.clone(),
-                                st.last_prompt_tokens,
+                            apply_interrupted_checkpoint_to_session(
+                                st,
+                                &snap,
+                                is_cancel,
+                                &err.to_string(),
                             )
                         };
-                        persist_session_to_disk(
-                            &ws,
-                            &session_id,
-                            &title_seed,
-                            snap.executed_model.as_deref().unwrap_or(""),
-                            &pm,
-                            &pu,
-                            pt,
-                            &pf,
-                            &pb,
-                        );
+                        if should_persist {
+                            let (title_seed, pm, pu, pf, pb, pt) = {
+                                let guard = ctx.sessions.lock().await;
+                                if let Some(st) = guard.get(&session_id) {
+                                    let title_seed = st
+                                        .messages
+                                        .iter()
+                                        .find(|m| {
+                                            matches!(m.role, llm_client::ChatRole::User)
+                                                && !m.content.trim().is_empty()
+                                        })
+                                        .map(|m| sanitize_session_title(&m.content, &session_id))
+                                        .unwrap_or_else(|| session_id.clone());
+                                    (
+                                        title_seed,
+                                        st.messages.clone(),
+                                        st.total_usage.clone(),
+                                        st.applied_files.clone(),
+                                        st.backup_ids.clone(),
+                                        st.last_prompt_tokens,
+                                    )
+                                } else {
+                                    (
+                                        session_id.clone(),
+                                        Vec::new(),
+                                        TokenUsage::default(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                        0,
+                                    )
+                                }
+                            };
+                            if !pm.is_empty() {
+                                persist_session_to_disk(
+                                    &ws,
+                                    &session_id,
+                                    &title_seed,
+                                    snap.executed_model.as_deref().unwrap_or(""),
+                                    &pm,
+                                    &pu,
+                                    pt,
+                                    &pf,
+                                    &pb,
+                                );
+                            }
+                        }
                     }
                     return Err((-32000, err.to_string()));
                 }
@@ -1907,8 +1977,12 @@ pub async fn dispatch_tool(
                 });
             }
             let engine = ctx.current_engine().await;
+            let sub_cancel = conn_cancel
+                .as_ref()
+                .map(|c| c.child_token())
+                .unwrap_or_else(CancellationToken::new);
             let receipts = engine
-                .spawn_sub_agents(&ws, specs, CancellationToken::new())
+                .spawn_sub_agents(&ws, specs, sub_cancel)
                 .await;
             Ok(json!({
                 "spawned_count": receipts.len(),
@@ -2019,13 +2093,71 @@ pub async fn dispatch_tool(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "missing session_id".into()))?;
-            let cancelled = if let Some(tok) = ctx.active_cancels.lock().await.remove(sid) {
+            let cancelled = if let Some((_, tok)) = ctx.active_cancels.lock().await.get(sid) {
                 tok.cancel();
                 true
             } else {
+                // Record early-cancel tombstone in case agent_run is still initializing
+                ctx.pending_cancels
+                    .lock()
+                    .await
+                    .insert(sid.to_string(), std::time::Instant::now());
                 false
             };
             Ok(json!({ "session_id": sid, "cancelled": cancelled }))
+        }
+        "steer_run" => {
+            let sid = args
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing session_id".into()))?;
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or((-32602, "missing prompt".into()))?
+                .to_string();
+            let queue_item_id = args
+                .get("queue_item_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let read_files: Vec<String> = args
+                .get("read_files")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let images: Vec<ImageAttachment> = args
+                .get("images")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let injected = if let Some(q_arc) = ctx.active_steers.lock().await.get(sid).cloned() {
+                if let Ok(mut q) = q_arc.lock() {
+                    q.push_back(agent_engine::SteerMessage {
+                        id: queue_item_id.clone(),
+                        prompt,
+                        read_files,
+                        images,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(json!({
+                "ok": true,
+                "session_id": sid,
+                "queue_item_id": queue_item_id,
+                "injected": injected,
+            }))
         }
         "rollback_changes" => {
             let file_path = args.get("file_path").and_then(Value::as_str);
@@ -2194,7 +2326,15 @@ pub async fn dispatch_tool(
                 "model": spec.model,
                 "max_turns": spec.max_turns,
             });
-            Box::pin(dispatch_tool(ctx, "agent_run", run_args, session_ws, notify_tx)).await
+            Box::pin(dispatch_tool_with_cancel(
+                ctx,
+                "agent_run",
+                run_args,
+                session_ws,
+                notify_tx,
+                conn_cancel,
+            ))
+            .await
         }
         "schedule_list" => {
             let tasks = SchedulerRegistry::for_workspace(&ws).list();
@@ -3309,6 +3449,7 @@ where
     });
 
     let mut session_ws: Option<PathBuf> = None;
+    let conn_cancel = CancellationToken::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -3404,17 +3545,19 @@ where
                         continue;
                     }
                 };
-                // Spawn concurrently so `cancel_job` or `list_capabilities` can arrive mid-run!
+                // Spawn concurrently so `cancel_job`, `steer_run`, or `list_capabilities` can arrive mid-run!
                 let ctx_c = Arc::clone(&ctx);
                 let out_c = out_tx.clone();
                 let ws_c = session_ws.clone();
+                let conn_c = conn_cancel.clone();
                 tokio::spawn(async move {
-                    let res = dispatch_tool(
+                    let res = dispatch_tool_with_cancel(
                         &ctx_c,
                         &params.name,
                         params.arguments,
                         ws_c.as_ref(),
                         Some(out_c.clone()),
+                        Some(conn_c),
                     )
                     .await;
                     let resp = match res {
@@ -3459,6 +3602,8 @@ where
         }
     }
 
+    // Cancel every in-flight agent/subagent run belonging to this disconnected pipe immediately
+    conn_cancel.cancel();
     global_fwd.abort();
     drop(out_tx);
     let _ = writer_task.await;
@@ -3735,6 +3880,87 @@ fn sanitize_session_title(raw: &str, fallback: &str) -> String {
     } else {
         clipped
     }
+}
+
+/// Applies a partial/interrupted live checkpoint to `LiveSessionState`.
+/// Returns `true` if the session messages changed and should be persisted to disk.
+///
+/// Cancellation policy (v1.5.3):
+/// - User-initiated Stop (`is_cancel == true`) with ZERO modified files (`snap.applied_files.is_empty()`):
+///   discard the cancelled user prompt and partial exploration completely from `st.messages` so
+///   the next user prompt starts cleanly with zero leakage of the aborted request.
+/// - User-initiated Stop AFTER files were modified (`!snap.applied_files.is_empty()`):
+///   preserve the file-edit audit trail and backups, and append an explicit cancellation boundary
+///   instructing the LLM to abandon the cancelled request completely unless asked to resume.
+/// - Unintentional interruption (`is_cancel == false`, e.g. network drop):
+///   preserve completed steps so the user can seamlessly continue.
+fn apply_interrupted_checkpoint_to_session(
+    st: &mut LiveSessionState,
+    snap: &agent_engine::LiveTurnCheckpoint,
+    is_cancel: bool,
+    err_msg: &str,
+) -> bool {
+    st.total_usage.accumulate(&snap.usage);
+    if is_cancel && snap.applied_files.is_empty() {
+        return false;
+    }
+
+    let mut partial_msgs = snap.messages.clone();
+    llm_client::enforce_message_history_invariants(&mut partial_msgs);
+    let note = if is_cancel {
+        "[CANCELLED BY USER] The previous request was stopped by the user after saving the file edits above. Abandon that cancelled request completely: do NOT continue, resume, or ask clarifying questions about it unless the user explicitly asks to resume it."
+            .to_string()
+    } else {
+        format!(
+            "[Turn interrupted: {err_msg}. Completed steps and file edits above were saved.]"
+        )
+    };
+    let last_is_assistant_text = partial_msgs
+        .last()
+        .map(|m| m.role == llm_client::ChatRole::Assistant && m.tool_calls.is_empty())
+        .unwrap_or(false);
+    if is_cancel {
+        // Always record the explicit cancellation boundary on user Stop even if the model had streamed partial text.
+        if last_is_assistant_text {
+            if let Some(last) = partial_msgs.last_mut() {
+                if !last.content.contains("[CANCELLED BY USER]") {
+                    if !last.content.trim().is_empty() {
+                        last.content.push_str("\n\n");
+                    }
+                    last.content.push_str(&note);
+                }
+            }
+        } else {
+            partial_msgs.push(llm_client::ChatMessage::assistant(note));
+        }
+    } else if !last_is_assistant_text {
+        partial_msgs.push(llm_client::ChatMessage::assistant(note));
+    }
+
+    st.messages = partial_msgs;
+    st.last_prompt_tokens = snap.last_prompt_tokens;
+    st.compactions += snap.compactions_performed;
+    if !snap.seen_reads.is_empty() {
+        st.seen_reads = snap.seen_reads.clone();
+    }
+    if !snap.plan_steps.is_empty() {
+        st.plan_steps = snap.plan_steps.clone();
+    }
+    st.cumulative_turns = st.cumulative_turns.saturating_add(snap.tool_turns.max(1));
+    if snap.frozen_workspace_block.is_some() {
+        st.frozen_workspace_block = snap.frozen_workspace_block.clone();
+    }
+    for f in &snap.applied_files {
+        if !st.applied_files.contains(f) {
+            st.applied_files.push(f.clone());
+        }
+    }
+    for b in &snap.backup_ids {
+        if !st.backup_ids.contains(b) {
+            st.backup_ids.push(b.clone());
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4844,5 +5070,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health["ok"], true);
+
+        // 5. v1.5.3: prompt_delivery_mode config + early-cancel tombstone + steer_run when idle
+        let upd = dispatch_tool(
+            &ctx,
+            "set_runtime_config",
+            json!({ "prompt_delivery_mode": "direct" }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd["system"]["prompt_delivery_mode"], "direct");
+        let caps = dispatch_tool(&ctx, "list_capabilities", json!({}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(caps["prompt_delivery_mode"], "direct");
+
+        let early = dispatch_tool(
+            &ctx,
+            "cancel_job",
+            json!({ "session_id": "sess_early_cancel" }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(early["cancelled"], false);
+        assert!(ctx.pending_cancels.lock().await.contains_key("sess_early_cancel"));
+
+        let steer_idle = dispatch_tool(
+            &ctx,
+            "steer_run",
+            json!({ "session_id": "sess_idle", "prompt": "check tests", "queue_item_id": "q_9" }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(steer_idle["ok"], true);
+        assert_eq!(steer_idle["injected"], false);
+    }
+
+    #[test]
+    fn v153_cancelled_turn_without_edits_is_discarded_from_session_history() {
+        let mut st = LiveSessionState::default();
+        st.messages = vec![
+            ChatMessage::user("Review architecture"),
+            ChatMessage::assistant("Architecture summary ready."),
+        ];
+        // Case 1: User sends "nâng cấp file 0", agent does read-only grep (0 file edits), then user clicks Stop.
+        let mut cp_no_edits = agent_engine::LiveTurnCheckpoint::default();
+        cp_no_edits.messages = st.messages.clone();
+        cp_no_edits.messages.push(ChatMessage::user("nâng cấp file 0"));
+        cp_no_edits.tool_turns = 1;
+        cp_no_edits.usage.input_tokens = 1200;
+        let persisted = apply_interrupted_checkpoint_to_session(
+            &mut st,
+            &cp_no_edits,
+            true,
+            "Cancelled by user",
+        );
+        assert!(!persisted, "Cancelled turn with zero file edits must NOT overwrite session history");
+        assert_eq!(st.messages.len(), 2, "Cancelled prompt must be completely discarded from AI history");
+        assert!(
+            !st.messages.iter().any(|m| m.content.contains("nâng cấp file 0")),
+            "Next prompt must see ZERO trace of the cancelled prompt"
+        );
+        assert_eq!(st.total_usage.input_tokens, 1200, "Usage telemetry must still accumulate accurately");
+
+        // Case 2: User clicks Stop AFTER files were modified -> keep edits & backup_ids AND append explicit abandon boundary.
+        let mut cp_with_edits = agent_engine::LiveTurnCheckpoint::default();
+        cp_with_edits.messages = st.messages.clone();
+        cp_with_edits.messages.push(ChatMessage::user("Refactor src/core.lua"));
+        cp_with_edits.applied_files = vec!["src/core.lua".into()];
+        cp_with_edits.backup_ids = vec!["bkp_core_1".into()];
+        cp_with_edits.tool_turns = 2;
+        let persisted_edits = apply_interrupted_checkpoint_to_session(
+            &mut st,
+            &cp_with_edits,
+            true,
+            "Cancelled by user",
+        );
+        assert!(persisted_edits);
+        assert!(st.applied_files.contains(&"src/core.lua".to_string()));
+        assert!(st.backup_ids.contains(&"bkp_core_1".to_string()));
+        let last_msg = st.messages.last().unwrap();
+        assert_eq!(last_msg.role, llm_client::ChatRole::Assistant);
+        assert!(
+            last_msg.content.contains("[CANCELLED BY USER]")
+                && last_msg.content.contains("Abandon that cancelled request"),
+            "Mid-edit cancellation must instruct LLM to abandon the cancelled request: {}",
+            last_msg.content
+        );
     }
 }

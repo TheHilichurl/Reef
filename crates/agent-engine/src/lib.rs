@@ -153,6 +153,12 @@ pub enum AgentEvent {
         zone: Option<String>,
         bubble: Option<String>,
     },
+    SteeringApplied {
+        job_id: String,
+        queue_item_id: Option<String>,
+        prompt: String,
+        read_files: Vec<String>,
+    },
     JobCompleted {
         job_id: String,
         turns: u32,
@@ -163,6 +169,16 @@ pub enum AgentEvent {
         job_id: String,
         error: String,
     },
+}
+
+/// Live mid-turn user follow-up message injected into an actively running `AgentEngine`
+/// session without aborting its ongoing task or breaking KV Prompt Cache prefix stability.
+#[derive(Debug, Clone)]
+pub struct SteerMessage {
+    pub id: Option<String>,
+    pub prompt: String,
+    pub read_files: Vec<String>,
+    pub images: Vec<ImageAttachment>,
 }
 
 /// U-04 Transactional Per-Turn Checkpoint shared between `AgentEngine` and `mcp-server`.
@@ -259,6 +275,8 @@ pub struct AgentRunRequest {
     pub prior_plan_steps: Vec<(String, String)>,
     /// U-04 Optional live per-turn checkpoint sink updated after every completed tool cycle.
     pub live_checkpoint: Option<Arc<std::sync::Mutex<LiveTurnCheckpoint>>>,
+    /// Optional live mid-turn steering queue drained safely between turns and before loop exit.
+    pub steer_queue: Option<Arc<std::sync::Mutex<VecDeque<SteerMessage>>>>,
 }
 
 impl AgentRunRequest {
@@ -290,6 +308,7 @@ impl AgentRunRequest {
             approved_commands: HashSet::new(),
             prior_plan_steps: Vec::new(),
             live_checkpoint: None,
+            steer_queue: None,
         }
     }
 }
@@ -1725,6 +1744,7 @@ impl AgentEngine {
                 &mut pending_safe_cmd,
                 frozen_workspace_block.as_deref(),
                 live_cp.as_ref(),
+                req.steer_queue.as_ref(),
                 cancel,
             )
             .await;
@@ -1928,6 +1948,100 @@ impl AgentEngine {
     /// jitter), multi-key failover on HTTP 402/quota exhaustion, TTFT measurement, and optional
     /// Turn-1 220-char text buffering (flushes in 0ms on any ToolCallStart) to prevent false-refusal
     /// text flicker before 1-shot recovery.
+    /// Drains any pending live mid-turn user steering messages and appends them cleanly
+    /// at the tail of `messages` (strictly preserving KV Prompt Cache prefix & tool bijection).
+    async fn drain_and_inject_steering(
+        &self,
+        steer_queue: &Arc<std::sync::Mutex<VecDeque<SteerMessage>>>,
+        workspace_root: &Path,
+        job_id: &str,
+        messages: &mut Vec<ChatMessage>,
+    ) -> bool {
+        let items: Vec<SteerMessage> = match steer_queue.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        if items.is_empty() {
+            return false;
+        }
+        for item in items {
+            let mut body = format!(
+                "[Live user update while your current task is running — keep your active task and progress intact, and also incorporate this request]:\n{}",
+                item.prompt.trim()
+            );
+            if !item.read_files.is_empty() {
+                let mut reqs = Vec::new();
+                for rf in &item.read_files {
+                    reqs.push(WorkerContextRequest::ReadFile {
+                        path: rf.clone(),
+                        start_line: None,
+                        end_line: None,
+                        ranges: None,
+                        byte_offset: None,
+                        max_bytes: None,
+                        tail_lines: None,
+                        symbol: None,
+                        visual: false,
+                    });
+                }
+                let fulfilled = crud::fulfill_worker_requests_async(
+                    workspace_root,
+                    &reqs,
+                    false,
+                    32 * 1024,
+                )
+                .await;
+                if !fulfilled.text.trim().is_empty() {
+                    body.push_str("\n\n[ATTACHED STEERING CONTEXT]\n");
+                    body.push_str(&fulfilled.text);
+                }
+            }
+            if item.images.is_empty() {
+                messages.push(ChatMessage::user(body));
+            } else {
+                messages.push(ChatMessage::user_with_images(body, item.images));
+            }
+            let _ = self.events_tx.send(AgentEvent::SteeringApplied {
+                job_id: job_id.to_string(),
+                queue_item_id: item.id,
+                prompt: item.prompt,
+                read_files: item.read_files,
+            });
+        }
+        true
+    }
+
+    /// Converts fallback raw `<ask_user>...</ask_user>` XML blocks emitted in plain text by
+    /// models that skip the native JSON `ask_user` tool into a real `AgentEvent::AskUser` card
+    /// and strips the raw XML cleanly from both `messages` and returned `final_text`.
+    fn finalize_response_with_inline_ask_user(
+        &self,
+        job_id: &str,
+        messages: &mut Vec<ChatMessage>,
+        raw_content: String,
+    ) -> String {
+        let Some(parsed) = extract_inline_ask_user_xml(&raw_content) else {
+            return raw_content;
+        };
+        let _ = self.events_tx.send(AgentEvent::AskUser {
+            job_id: job_id.to_string(),
+            question: parsed.question.clone(),
+            options: parsed.options.clone(),
+            multi_select: parsed.multi_select,
+        });
+        let cleaned = if parsed.cleaned_text.trim().is_empty() {
+            format!("[ASK_USER] {}", parsed.question)
+        } else {
+            parsed.cleaned_text
+        };
+        if let Some(last) = messages.last_mut() {
+            if last.role == ChatRole::Assistant && last.tool_calls.is_empty() {
+                last.content = cleaned.clone();
+            }
+        }
+        cleaned
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn complete_with_midloop_resilience(
         &self,
@@ -2437,6 +2551,7 @@ impl AgentEngine {
         pending_safe_cmd: &mut Option<String>,
         frozen_workspace_block: Option<&str>,
         live_cp: Option<&Arc<std::sync::Mutex<LiveTurnCheckpoint>>>,
+        steer_queue: Option<&Arc<std::sync::Mutex<VecDeque<SteerMessage>>>>,
         cancel: CancellationToken,
     ) -> Result<String, EngineError> {
         let mut prev_tool_sig = String::new();
@@ -2855,7 +2970,28 @@ impl AgentEngine {
             });
 
             if resp.tool_calls.is_empty() {
-                return Ok(resp.content);
+                // Before returning final_text, check if the user injected a live steering message
+                // while this turn was finishing so follow-up guidance is NEVER dropped.
+                if let Some(sq) = steer_queue {
+                    if self
+                        .drain_and_inject_steering(
+                            sq,
+                            workspace_root,
+                            &envelope.job_id,
+                            messages,
+                        )
+                        .await
+                        && turn < max_turns
+                    {
+                        hard_stop_armed = false;
+                        continue;
+                    }
+                }
+                return Ok(self.finalize_response_with_inline_ask_user(
+                    &envelope.job_id,
+                    messages,
+                    resp.content,
+                ));
             }
 
             // If a hard anti-spiral / token-budget stop was already armed on the previous turn
@@ -3020,7 +3156,12 @@ impl AgentEngine {
                     });
                 }
             }
-            for (i, ok, txt, imgs, par_ms) in join_all(parallel_futs).await {
+            let par_results = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                out = join_all(parallel_futs) => out,
+            };
+            for (i, ok, txt, imgs, par_ms) in par_results {
                 if imgs.is_empty() && txt.len() >= 180 {
                     if let Some((_, k)) = parallel_memo_keys.iter().find(|(pi, _)| *pi == i) {
                         local_memo.insert(k.clone(), (global_turn, txt.len()));
@@ -3036,6 +3177,9 @@ impl AgentEngine {
 
             let tool_batch_start = std::time::Instant::now();
             for (idx, act_res) in decoded {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Llm(LlmError::Cancelled));
+                }
                 let call = &resp.tool_calls[idx];
                 let t_call = std::time::Instant::now();
                 let mut pre_measured_ms: Option<u64> = None;
@@ -3134,9 +3278,11 @@ impl AgentEngine {
                             size,
                             output_name,
                         }) => {
-                            let res = self
-                                .exec_generate_image(workspace_root, &prompt, size.as_deref(), output_name.as_deref())
-                                .await;
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                r = self.exec_generate_image(workspace_root, &prompt, size.as_deref(), output_name.as_deref()) => r,
+                            };
                             match res {
                                 Ok(rel_path) => {
                                     let full = workspace_root.join(&rel_path);
@@ -3167,15 +3313,17 @@ impl AgentEngine {
                             };
                             let ws_c = workspace_root.to_path_buf();
                             let lang_c = language.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                harness_core::stt::transcribe_audio_file(
-                                    Some(&ws_c),
-                                    &target,
-                                    lang_c.as_deref(),
-                                )
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("STT worker join error: {e}")));
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                r = tokio::task::spawn_blocking(move || {
+                                    harness_core::stt::transcribe_audio_file(
+                                        Some(&ws_c),
+                                        &target,
+                                        lang_c.as_deref(),
+                                    )
+                                }) => r.unwrap_or_else(|e| Err(format!("STT worker join error: {e}"))),
+                            };
                             match res {
                                 Ok(tr) => (
                                     true,
@@ -3190,15 +3338,22 @@ impl AgentEngine {
                             let mut combined_imgs = Vec::new();
                             let mut all_ok = true;
                             for sub in sub_actions {
+                                if cancel.is_cancelled() {
+                                    return Err(EngineError::Llm(LlmError::Cancelled));
+                                }
                                 match sub {
                                     NativeToolAction::ContextRequest(req_item) => {
-                                        let fulfilled = crud::fulfill_worker_requests_async(
-                                            workspace_root,
-                                            &[req_item],
-                                            allow_shell,
-                                            48 * 1024,
-                                        )
-                                        .await;
+                                        let single_req = [req_item];
+                                        let fulfilled = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                            f = crud::fulfill_worker_requests_async(
+                                                workspace_root,
+                                                &single_req,
+                                                allow_shell,
+                                                48 * 1024,
+                                            ) => f,
+                                        };
                                         combined_txt.push_str(&fulfilled.text);
                                         combined_imgs.extend(load_media_attachments(
                                             &fulfilled.media_attachments,
@@ -3351,32 +3506,34 @@ impl AgentEngine {
                             let args_c = args.clone();
                             let ev_tx_b = self.events_tx.clone();
                             let jid_b = envelope.job_id.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                harness_core::browser::execute_browser_action_with_progress(
-                                    &ws_c,
-                                    &act_c,
-                                    &args_c,
-                                    |step, total, step_act, target| {
-                                        let suffix = if target.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" {target}")
-                                        };
-                                        let _ = ev_tx_b.send(AgentEvent::FocusUpdated {
-                                            job_id: jid_b.clone(),
-                                            focus: format!(
-                                                "Browser batch {step}/{total}: {step_act}{suffix}"
-                                            ),
-                                        });
-                                    },
-                                )
-                            })
-                            .await
-                            .unwrap_or_else(|e| harness_core::browser::BrowserExecResult {
-                                ok: false,
-                                text: format!("[BROWSER JOIN ERROR]: {e}"),
-                                screenshot_path: None,
-                            });
+                            let res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                r = tokio::task::spawn_blocking(move || {
+                                    harness_core::browser::execute_browser_action_with_progress(
+                                        &ws_c,
+                                        &act_c,
+                                        &args_c,
+                                        |step, total, step_act, target| {
+                                            let suffix = if target.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" {target}")
+                                            };
+                                            let _ = ev_tx_b.send(AgentEvent::FocusUpdated {
+                                                job_id: jid_b.clone(),
+                                                focus: format!(
+                                                    "Browser batch {step}/{total}: {step_act}{suffix}"
+                                                ),
+                                            });
+                                        },
+                                    )
+                                }) => r.unwrap_or_else(|e| harness_core::browser::BrowserExecResult {
+                                    ok: false,
+                                    text: format!("[BROWSER JOIN ERROR]: {e}"),
+                                    screenshot_path: None,
+                                }),
+                            };
                             let mut imgs = Vec::new();
                             if let Some(sp) = res.screenshot_path {
                                 let rel = sp
@@ -3511,6 +3668,9 @@ impl AgentEngine {
                                         std::collections::HashMap::new();
                                     let mut stage_reports = Vec::new();
                                     for st in stage_list {
+                                        if cancel.is_cancelled() {
+                                            return Err(EngineError::Llm(LlmError::Cancelled));
+                                        }
                                         if st.parallel && st.tasks.len() > 1 {
                                             let specs: Vec<SubAgentTaskSpec> = st
                                                 .tasks
@@ -3749,15 +3909,18 @@ impl AgentEngine {
                             (true, out_s, Vec::new())
                         }
                         Ok(NativeToolAction::BatchContextRequests(batch_reqs)) => {
-                            let fulfilled = crud::fulfill_worker_requests_with_cache(
-                                workspace_root,
-                                &batch_reqs,
-                                allow_shell,
-                                64 * 1024,
-                                seen_reads,
-                                global_turn,
-                            )
-                            .await;
+                            let fulfilled = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                f = crud::fulfill_worker_requests_with_cache(
+                                    workspace_root,
+                                    &batch_reqs,
+                                    allow_shell,
+                                    64 * 1024,
+                                    seen_reads,
+                                    global_turn,
+                                ) => f,
+                            };
                             let imgs = load_media_attachments(&fulfilled.media_attachments);
                             let mut text_out = fulfilled.text;
                             if fulfilled.media_attachments.len() > imgs.len() {
@@ -3867,15 +4030,19 @@ impl AgentEngine {
                                     });
                                 }
                             }
-                            let fulfilled = crud::fulfill_worker_requests_with_cache(
-                                workspace_root,
-                                &[req_item],
-                                allow_shell,
-                                64 * 1024,
-                                seen_reads,
-                                global_turn,
-                            )
-                            .await;
+                            let single_req = [req_item];
+                            let fulfilled = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(EngineError::Llm(LlmError::Cancelled)),
+                                f = crud::fulfill_worker_requests_with_cache(
+                                    workspace_root,
+                                    &single_req,
+                                    allow_shell,
+                                    64 * 1024,
+                                    seen_reads,
+                                    global_turn,
+                                ) => f,
+                            };
                             let req_ms = t_req.elapsed().as_millis() as u64;
                             if is_ocr {
                                 if let Ok(mut pt) = self.perf_tracker.lock() {
@@ -4155,6 +4322,18 @@ impl AgentEngine {
                 messages.push(ChatMessage::user(
                     "[System: Pacing hint — You have spent 10+ consecutive turns running incremental micro-probes without writing a deliverable or running a batch script. Consolidate remaining checks into ONE batch `run_script` / `mcp_call_batch` call or proceed directly to creating/patching the target deliverable or final answer now.]",
                 ));
+            }
+
+            // Live Mid-Turn Steering Injection: drain any queued follow-up messages the user
+            // sent while tools were running and append cleanly AFTER all tool_result blocks
+            // (preserving strict tool_use -> tool_result bijection AND 100% KV Prefix Cache!).
+            if let Some(sq) = steer_queue {
+                if self
+                    .drain_and_inject_steering(sq, workspace_root, &envelope.job_id, messages)
+                    .await
+                {
+                    hard_stop_armed = false;
+                }
             }
 
             // U-04 Transactional Per-Turn Checkpoint: snapshot all completed tool cycles atomically
@@ -5287,6 +5466,142 @@ fn load_media_attachments(items: &[(String, PathBuf)]) -> Vec<ImageAttachment> {
         });
     }
     out
+}
+
+#[derive(Debug, Clone)]
+struct InlineAskUserXml {
+    cleaned_text: String,
+    question: String,
+    options: Vec<String>,
+    multi_select: bool,
+}
+
+fn extract_tag_inner_ascii(raw: &str, low: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let s = low.find(&open)?;
+    let after_open = low[s + open.len()..].find('>')? + s + open.len() + 1;
+    let e = low[after_open..].find(&close)? + after_open;
+    let inner = raw[after_open..e].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+fn extract_all_tag_inners_ascii(raw: &str, low: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut cur = 0usize;
+    while cur < low.len() {
+        let Some(rel_s) = low[cur..].find(&open) else {
+            break;
+        };
+        let s = cur + rel_s;
+        // Ensure tag boundary (space, '>', or '/')
+        let next_ch = low.as_bytes().get(s + open.len()).copied();
+        if !matches!(next_ch, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+            cur = s + open.len();
+            continue;
+        }
+        let Some(gt_rel) = low[s + open.len()..].find('>') else {
+            break;
+        };
+        let body_start = s + open.len() + gt_rel + 1;
+        let Some(end_rel) = low[body_start..].find(&close) else {
+            break;
+        };
+        let body_end = body_start + end_rel;
+        let val = raw[body_start..body_end].trim();
+        if !val.is_empty() {
+            out.push(val.to_string());
+        }
+        cur = body_end + close.len();
+    }
+    out
+}
+
+/// Parses fallback inline `<ask_user>...</ask_user>` XML or JSON blocks emitted in plain text
+/// by models that hallucinate XML tool syntax instead of invoking the native `ask_user` tool.
+fn extract_inline_ask_user_xml(text: &str) -> Option<InlineAskUserXml> {
+    let low = text.to_ascii_lowercase();
+    let start = low.find("<ask_user")?;
+    let next_ch = low.as_bytes().get(start + 9).copied();
+    if !matches!(next_ch, Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+        return None;
+    }
+    let open_end = low[start + 9..].find('>')? + start + 9;
+    let open_tag = &text[start..=open_end];
+    let body_start = open_end + 1;
+    let (body_end, block_end) = if let Some(rel_close) = low[body_start..].find("</ask_user>") {
+        let be = body_start + rel_close;
+        (be, be + "</ask_user>".len())
+    } else {
+        (text.len(), text.len())
+    };
+    let inner_raw = text[body_start..body_end].trim();
+    let inner_low = inner_raw.to_ascii_lowercase();
+
+    let mut question = String::new();
+    let mut options: Vec<String> = Vec::new();
+    let mut multi_select = open_tag.to_ascii_lowercase().contains("multi_select=\"true\"")
+        || open_tag.to_ascii_lowercase().contains("multi_select='true'");
+
+    // Format 1: JSON body inside <ask_user>{ "question": ..., "options": [...] }</ask_user>
+    if inner_raw.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(inner_raw) {
+            if let Some(q) = v.get("question").and_then(|x| x.as_str()) {
+                question = q.trim().to_string();
+            }
+            if let Some(arr) = v.get("options").and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        options.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(ms) = v.get("multi_select").and_then(|x| x.as_bool()) {
+                multi_select = ms;
+            }
+        }
+    }
+
+    // Format 2: XML tags <question>...</question> + <options><option>...</option></options>
+    if question.is_empty() {
+        if let Some(q) = extract_tag_inner_ascii(inner_raw, &inner_low, "question") {
+            question = q;
+        }
+    }
+    if options.is_empty() {
+        options = extract_all_tag_inners_ascii(inner_raw, &inner_low, "option");
+    }
+    if let Some(ms) = extract_tag_inner_ascii(inner_raw, &inner_low, "multi_select") {
+        if ms.eq_ignore_ascii_case("true") {
+            multi_select = true;
+        }
+    }
+
+    if question.is_empty() {
+        return None;
+    }
+
+    let before = text[..start].trim_end();
+    let after = text[block_end..].trim_start();
+    let cleaned_text = match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before}\n\n{after}"),
+    };
+
+    Some(InlineAskUserXml {
+        cleaned_text,
+        question,
+        options,
+        multi_select,
+    })
 }
 
 #[cfg(test)]
@@ -7618,5 +7933,241 @@ mod tests {
             ))
         );
         assert_eq!(streamed_text, "Kết quả kiểm tra đã sẵn sàng.");
+    }
+
+    #[tokio::test]
+    async fn v153_cancel_aborts_blocking_shell_tool_promptly() {
+        struct SlowShellProvider;
+        impl LlmProvider for SlowShellProvider {
+            fn endpoint_id(&self) -> &str {
+                "mock_cancel_shell"
+            }
+            fn complete<'a>(
+                &'a self,
+                _req: &'a LlmRequest,
+                _stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+                _cancel: CancellationToken,
+            ) -> llm_client::BoxFuture<'a, Result<LlmResponse, LlmError>> {
+                Box::pin(async move {
+                    Ok(LlmResponse {
+                        content: String::new(),
+                        reasoning: None,
+                        reasoning_signature: None,
+                        tool_calls: vec![llm_client::ToolCall {
+                            id: "tc_sleep_1".into(),
+                            name: "run_cmd".into(),
+                            arguments: serde_json::json!({
+                                "cmd": "Start-Sleep -Seconds 15; Write-Output DONE",
+                                "timeout_sec": 30
+                            }),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: TokenUsage { output_tokens: 12, ..Default::default() },
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(AgentEngine::new(
+            ConfigManager::in_memory(RuntimeConfig::default()),
+            Arc::new(FileLockManager::in_memory()),
+            Arc::new(JobPackager::new(dir.path()).unwrap()),
+            Arc::new(KeyPool::from_endpoints(Vec::new())),
+        ));
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            cancel_bg.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = engine
+            .run_with_provider(
+                &SlowShellProvider,
+                "mock_cancel_shell",
+                "deepseek/test",
+                true,
+                AgentRunRequest::simple(dir.path().to_path_buf(), "Run long sleep"),
+                cancel,
+            )
+            .await
+            .expect_err("blocking shell tool must abort promptly when cancelled");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, EngineError::Llm(LlmError::Cancelled)),
+            "Expected LlmError::Cancelled, got: {err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "Cancel took too long ({elapsed:?}); blocking shell tool did not abort promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn v153_live_steering_injects_mid_turn_and_before_exit_without_forgetting_task() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SteerTestProvider {
+            turn: AtomicUsize,
+            steer_q: Arc<std::sync::Mutex<VecDeque<SteerMessage>>>,
+            saw_mid_steer: Arc<AtomicBool>,
+            saw_exit_steer: Arc<AtomicBool>,
+        }
+        impl LlmProvider for SteerTestProvider {
+            fn endpoint_id(&self) -> &str {
+                "mock_steer"
+            }
+            fn complete<'a>(
+                &'a self,
+                req: &'a LlmRequest,
+                _stream_tx: Option<mpsc::UnboundedSender<StreamDelta>>,
+                _cancel: CancellationToken,
+            ) -> llm_client::BoxFuture<'a, Result<LlmResponse, LlmError>> {
+                Box::pin(async move {
+                    let t = self.turn.fetch_add(1, Ordering::SeqCst);
+                    if t == 0 {
+                        // Queue a mid-turn steer message right before tool execution completes
+                        self.steer_q.lock().unwrap().push_back(SteerMessage {
+                            id: Some("q_1".into()),
+                            prompt: "Also include version badge in summary.".into(),
+                            read_files: Vec::new(),
+                            images: Vec::new(),
+                        });
+                        Ok(LlmResponse {
+                            content: "Inspecting workspace first.".into(),
+                            reasoning: None,
+                            reasoning_signature: None,
+                            tool_calls: vec![llm_client::ToolCall {
+                                id: "tc_1".into(),
+                                name: "scan_workspace".into(),
+                                arguments: serde_json::json!({}),
+                            }],
+                            finish_reason: "tool_calls".into(),
+                            usage: TokenUsage { output_tokens: 15, ..Default::default() },
+                        })
+                    } else if t == 1 {
+                        // Verify turn 2 sees BOTH the original task AND the mid-turn steer message
+                        // right AFTER the tool_result!
+                        let joined: String = req
+                            .messages
+                            .iter()
+                            .map(|m| m.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if joined.contains("Audit project layout")
+                            && joined.contains("Also include version badge in summary.")
+                        {
+                            self.saw_mid_steer.store(true, Ordering::SeqCst);
+                        }
+                        // Now inject a second steer message just as model is about to finish!
+                        self.steer_q.lock().unwrap().push_back(SteerMessage {
+                            id: Some("q_2".into()),
+                            prompt: "Add final checksum line too.".into(),
+                            read_files: Vec::new(),
+                            images: Vec::new(),
+                        });
+                        Ok(LlmResponse {
+                            content: "Initial audit done with version badge.".into(),
+                            reasoning: None,
+                            reasoning_signature: None,
+                            tool_calls: Vec::new(),
+                            finish_reason: "stop".into(),
+                            usage: TokenUsage { output_tokens: 20, ..Default::default() },
+                        })
+                    } else {
+                        let joined: String = req
+                            .messages
+                            .iter()
+                            .map(|m| m.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if joined.contains("Add final checksum line too.") {
+                            self.saw_exit_steer.store(true, Ordering::SeqCst);
+                        }
+                        Ok(LlmResponse {
+                            content: "Final audit complete with version badge and checksum.".into(),
+                            reasoning: None,
+                            reasoning_signature: None,
+                            tool_calls: Vec::new(),
+                            finish_reason: "stop".into(),
+                            usage: TokenUsage { output_tokens: 22, ..Default::default() },
+                        })
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "# Demo\n").unwrap();
+        let steer_q = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let saw_mid = Arc::new(AtomicBool::new(false));
+        let saw_exit = Arc::new(AtomicBool::new(false));
+        let provider = SteerTestProvider {
+            turn: AtomicUsize::new(0),
+            steer_q: Arc::clone(&steer_q),
+            saw_mid_steer: Arc::clone(&saw_mid),
+            saw_exit_steer: Arc::clone(&saw_exit),
+        };
+        let engine = Arc::new(AgentEngine::new(
+            ConfigManager::in_memory(RuntimeConfig::default()),
+            Arc::new(FileLockManager::in_memory()),
+            Arc::new(JobPackager::new(dir.path()).unwrap()),
+            Arc::new(KeyPool::from_endpoints(Vec::new())),
+        ));
+        let mut rx = engine.subscribe();
+        let mut req = AgentRunRequest::simple(dir.path().to_path_buf(), "Audit project layout");
+        req.steer_queue = Some(Arc::clone(&steer_q));
+        let res = engine
+            .run_with_provider(
+                &provider,
+                "mock_steer",
+                "deepseek/test",
+                true,
+                req,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(saw_mid.load(Ordering::SeqCst), "Mid-turn steering must be visible without losing original task");
+        assert!(saw_exit.load(Ordering::SeqCst), "Pre-exit steering must continue loop instead of dropping prompt");
+        assert!(res.final_text.contains("checksum"));
+        let mut steer_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::SteeringApplied { queue_item_id, .. } = ev {
+                steer_ids.push(queue_item_id);
+            }
+        }
+        assert_eq!(steer_ids, vec![Some("q_1".into()), Some("q_2".into())]);
+    }
+
+    #[test]
+    fn v153_inline_xml_ask_user_is_converted_to_event_and_stripped() {
+        let raw = r#"Cần bạn chốt 1 điểm trước khi tôi lên kế hoạch:
+
+<ask_user>
+<question>Về câu "nâng cấp file 0" — tôi chưa thấy tên "file 0" trong repo (grep 0 khớp). Ý bạn là file nào?</question>
+<options>
+<option>src/core.lua — module nền 0 (context, UILib, PhysicsFlyTo, boat nav, webhook, config)</option>
+<option>dist/hilichurl_local.lua — file bundle standalone duy nhất</option>
+<option>modular/loader.lua — loader/key system (đứng trước src)</option>
+<option>Khác — tôi sẽ ghi rõ tên file</option>
+</options>
+</ask_user>"#;
+        let parsed = extract_inline_ask_user_xml(raw).expect("Must parse inline <ask_user> XML");
+        assert!(parsed.cleaned_text.contains("Cần bạn chốt 1 điểm"));
+        assert!(!parsed.cleaned_text.contains("<ask_user>"));
+        assert!(!parsed.cleaned_text.contains("<question>"));
+        assert!(!parsed.cleaned_text.contains("<option>"));
+        assert!(parsed.question.contains("Ý bạn là file nào?"));
+        assert_eq!(parsed.options.len(), 4);
+        assert!(parsed.options[0].starts_with("src/core.lua"));
+        assert!(!parsed.multi_select);
+
+        let json_variant = r#"<ask_user>{"question":"Pick build target?","options":["Debug","Release"],"multi_select":true}</ask_user>"#;
+        let parsed_j = extract_inline_ask_user_xml(json_variant).expect("Must parse JSON inside <ask_user>");
+        assert_eq!(parsed_j.question, "Pick build target?");
+        assert_eq!(parsed_j.options, vec!["Debug".to_string(), "Release".to_string()]);
+        assert!(parsed_j.multi_select);
     }
 }

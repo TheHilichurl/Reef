@@ -813,13 +813,25 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: GENERAL -->
         <section class="sec-pane" id="sec-general">
           <h1 class="sec-title">General</h1>
-          <p class="sec-sub">Core runtime limits and workspace automation defaults. Context compaction and prompt caching are managed automatically to maximize cache reuse.</p>
+          <p class="sec-sub">Core limits, prompt behavior, and workspace defaults.</p>
 
           <div class="setting-card">
             <div class="setting-row">
               <div class="sr-left">
+                <div class="sr-title">When sending while busy</div>
+                <div class="sr-desc">Queue follow-up prompts or send them directly into the active run.</div>
+              </div>
+              <div class="sr-right">
+                <select id="setPromptDeliveryMode" style="min-width:175px" data-tip="Choose Queue or Direct mid-turn delivery">
+                  <option value="queue">Queue (Default)</option>
+                  <option value="direct">Direct (Send mid-turn)</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="sr-left">
                 <div class="sr-title">Daily budget guard (USD)</div>
-                <div class="sr-desc">Pause autonomous loops if daily net-paid API spend exceeds this safety cap (set 0 for unlimited; free quota excluded).</div>
+                <div class="sr-desc">Pause runs if daily paid spend hits this limit (0 = unlimited).</div>
               </div>
               <div class="sr-right">
                 <input type="number" id="setBudget" min="0" step="0.5" value="5.0" style="width:96px;text-align:right" />
@@ -828,7 +840,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Allow shell &amp; Windows PC control</div>
-                <div class="sr-desc">Permit terminal commands, GUI automation, and offline ReefOCR actions.</div>
+                <div class="sr-desc">Permit terminal commands, GUI actions, and offline screen OCR.</div>
               </div>
               <div class="sr-right">
                 <label class="switch" data-tip="Toggle local shell &amp; PC automation">
@@ -839,8 +851,8 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Voice Input Language (Offline Speech-to-Text)</div>
-                <div class="sr-desc">Preferred language for ReefSTT 2.0 microphone transcription (Whisper-Small KV-Cache).</div>
+                <div class="sr-title">Voice Input Language</div>
+                <div class="sr-desc">Language for offline microphone transcription.</div>
               </div>
               <div class="sr-right">
                 <select id="setSttLang" style="min-width:165px">
@@ -852,14 +864,14 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Inline Code Suggestions (Ghost-Text) <span class="badge" id="fimUsageBadge">Today FIM: 0 tokens</span></div>
-                <div class="sr-desc" id="fimDescText">Optional inline code completion while typing (default OFF = 0 tokens; no keyboard shortcuts). No hard limit — displays a warning when daily usage reaches &gt;= 200K tokens.</div>
+                <div class="sr-title">Inline Code Suggestions <span class="badge" id="fimUsageBadge">Today FIM: 0 tokens</span></div>
+                <div class="sr-desc" id="fimDescText">Ghost-text completion while typing (default off). Warns at 200K tokens/day.</div>
               </div>
               <div class="sr-right" style="gap:10px">
-                <select id="setFimModel" style="min-width:155px" data-tip="Model used for Inline Code Suggestions">
+                <select id="setFimModel" style="min-width:155px" data-tip="Model used for inline suggestions">
                   <option value="">Auto (fastest Flash)</option>
                 </select>
-                <label class="switch" data-tip="Enable or disable Inline Code Suggestions (Settings-only)">
+                <label class="switch" data-tip="Toggle inline code suggestions">
                   <input type="checkbox" id="setFimEnabled" />
                   <span class="slider"></span>
                 </label>
@@ -868,10 +880,10 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Task Completion Notification</div>
-                <div class="sr-desc">Show a notification when the agent finishes a task or waits for your input.</div>
+                <div class="sr-desc">Notify when the agent finishes or needs your input.</div>
               </div>
               <div class="sr-right">
-                <label class="switch" data-tip="Toggle task completion notification">
+                <label class="switch" data-tip="Toggle completion notifications">
                   <input type="checkbox" id="setNotifyOnComplete" checked />
                   <span class="slider"></span>
                 </label>
@@ -880,11 +892,11 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Completion Sound</div>
-                <div class="sr-desc">Play a soft crystalline chime when a task completes (works even when the IDE is in the background).</div>
+                <div class="sr-desc">Play a chime when a task finishes.</div>
               </div>
               <div class="sr-right" style="gap:10px">
-                <button type="button" class="btn sm" id="btnTestNotifySound" data-tip="Preview completion notification sound">Test Sound</button>
-                <label class="switch" data-tip="Toggle task completion sound">
+                <button type="button" class="btn sm" id="btnTestNotifySound" data-tip="Preview completion sound">Test Sound</button>
+                <label class="switch" data-tip="Toggle completion sound">
                   <input type="checkbox" id="setNotifySound" checked />
                   <span class="slider"></span>
                 </label>
@@ -892,20 +904,20 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Prompt cache optimization</div>
-                <div class="sr-desc" id="generalCacheDesc">Automatic native prefix caching keeps repeated prompt prefixes warm (&gt;=95% hit).</div>
+                <div class="sr-title">Prompt cache check</div>
+                <div class="sr-desc" id="generalCacheDesc">Verify whether your API provider supports prompt caching.</div>
               </div>
               <div class="sr-right">
-                <button class="btn sm" id="btnGenProbeCache" data-tip="Verify server KV prompt-cache hit rate">Probe Cache</button>
+                <button class="btn sm" id="btnGenProbeCache" data-tip="Check prompt-cache hit rate">Probe Cache</button>
               </div>
             </div>
           </div>
 
           <h2 class="sub-heading" style="margin-top:20px">Custom Agent Rules</h2>
-          <p class="sub-desc">Optional personal rules injected once into Layer 1 (<code>config/rules.md</code>) without invalidating global Layer-0 prompt cache.</p>
+          <p class="sub-desc">Extra instructions loaded from <code>config/rules.md</code> for every chat.</p>
           <div class="setting-card setting-card-pad">
             <div class="field" style="margin-bottom:0">
-              <label for="setCustomRules">Workspace &amp; Global Agent Instructions (<code>config/rules.md</code>)</label>
+              <label for="setCustomRules">Agent Instructions (<code>config/rules.md</code>)</label>
               <textarea id="setCustomRules" rows="5" placeholder="Example: Always respond concisely in Vietnamese; run cargo test after Rust edits..." style="width:100%;min-height:108px;resize:vertical;font-family:var(--font-mono);font-size:12px;line-height:1.45"></textarea>
             </div>
           </div>
@@ -918,7 +930,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: APPEARANCE -->
         <section class="sec-pane" id="sec-appearance">
           <h1 class="sec-title">Appearance</h1>
-          <p class="sec-sub">Switch between Standard and 2D Pixel IDE styles, customize your Light/Dark background color, and tune the Coral RGB accent.</p>
+          <p class="sec-sub">Theme style, background color, and accent color.</p>
 
           <h2 class="sub-heading" style="margin-top:0">Interface Style</h2>
           <div class="style-grid" id="styleGrid">
@@ -928,7 +940,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
                 <span class="sp-line"></span>
               </div>
               <div class="style-card-title"><span>Standard</span><span class="badge ok">Default</span></div>
-              <div class="style-card-desc">Clean modern editorial dark/light IDE with smooth corners and crisp hairline borders.</div>
+              <div class="style-card-desc">Modern smooth dark/light layout.</div>
             </button>
             <button type="button" class="style-card" id="btnStylePixel" data-style="pixel">
               <div class="style-preview pixel">
@@ -936,7 +948,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
                 <span class="sp-line"></span>
               </div>
               <div class="style-card-title"><span>Pixel 2D</span><span class="badge accent">Retro 2D</span></div>
-              <div class="style-card-desc">Sharp 2D pixel-art IDE frames, 0px corners, stepped bevel buttons, and RPG dialogue frames.</div>
+              <div class="style-card-desc">Sharp 2D pixel frames and retro panels.</div>
             </button>
           </div>
 
@@ -950,7 +962,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
                 </div>
               </div>
               <div class="theme-preview-actions">
-                <span style="font-size:12px;color:var(--muted)">Syncs IDE surfaces, style, Coral icon, Taskbar &amp; Reefy</span>
+                <span style="font-size:12px;color:var(--muted)">Applies theme, style, and app icon.</span>
                 <button class="btn primary" id="btnApplyTheme">Apply Theme &amp; Style</button>
               </div>
             </div>
@@ -996,7 +1008,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
               <div class="rgb-presets" id="rgbPresets"></div>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px;color:var(--muted)">
-              <span>Reefy mascot automatically syncs her Coral accent with this RGB color.</span>
+              <span>Reefy's accent color follows this RGB color.</span>
               <button type="button" class="btn sm" id="btnJumpReefy">Customize Reefy</button>
             </div>
           </div>
@@ -1005,13 +1017,13 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: REEFY MASCOT COMPANION -->
         <section class="sec-pane" id="sec-reefy">
           <h1 class="sec-title">Reefy Mascot</h1>
-          <p class="sec-sub">Interactive 2D pixel-art IDE companion &amp; live agent expression channel. Reefy sits on your New Chat stage and jumps out across Explorer, Code Editor, and Terminal to express what the agent is doing via animations and speech bubbles.</p>
+          <p class="sec-sub">2D pixel companion that reacts to agent activity across the IDE.</p>
 
           <div class="setting-card">
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Enable Reefy Mascot</div>
-                <div class="sr-desc">Show Reefy inside Reef IDE (default ON). Turning this off stops rendering immediately (0% CPU/GPU).</div>
+                <div class="sr-desc">Show Reefy in the IDE (turning off stops rendering completely).</div>
               </div>
               <div class="sr-right">
                 <label class="switch" data-tip="Toggle Reefy mascot ON or OFF">
@@ -1022,11 +1034,11 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Free Roaming Across IDE Panes</div>
-                <div class="sr-desc">Allow Reefy to walk between Explorer, Code Editor, Terminal, Status Bar, and Chat (auto-dodges your typing cursor).</div>
+                <div class="sr-title">Free Roaming</div>
+                <div class="sr-desc">Let Reefy walk across Explorer, Editor, Terminal, and Chat.</div>
               </div>
               <div class="sr-right">
-                <label class="switch" data-tip="Allow free movement across all IDE panes">
+                <label class="switch" data-tip="Allow movement across IDE panes">
                   <input type="checkbox" id="setMascotRoaming" checked />
                   <span class="slider"></span>
                 </label>
@@ -1034,11 +1046,11 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Status Speech Bubbles</div>
-                <div class="sr-desc">Show short auto-fading progress notes when Reefy starts searching, editing, or building.</div>
+                <div class="sr-title">Speech Bubbles</div>
+                <div class="sr-desc">Show short status bubbles while the agent works.</div>
               </div>
               <div class="sr-right">
-                <label class="switch" data-tip="Toggle compact Reefy speech bubbles">
+                <label class="switch" data-tip="Toggle Reefy speech bubbles">
                   <input type="checkbox" id="setMascotBubbles" checked />
                   <span class="slider"></span>
                 </label>
@@ -1046,11 +1058,11 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Mascot Speech Language</div>
-                <div class="sr-desc">Synchronize Reefy's pixel speech bubbles with your chat language (Auto) or lock to Vietnamese / English.</div>
+                <div class="sr-title">Speech Language</div>
+                <div class="sr-desc">Match your chat language or lock to Vietnamese / English.</div>
               </div>
               <div class="sr-right">
-                <select id="setMascotLang" style="min-width:170px" data-tip="Choose Reefy dialogue &amp; status language">
+                <select id="setMascotLang" style="min-width:170px" data-tip="Choose Reefy dialogue language">
                   <option value="auto">Auto (Follow Chat)</option>
                   <option value="vi">Tiếng Việt</option>
                   <option value="en">English</option>
@@ -1060,7 +1072,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             <div class="setting-row" style="flex-wrap:wrap;gap:12px">
               <div class="sr-left">
                 <div class="sr-title">Mascot Size <span class="badge" id="mascotScaleValue">102px</span></div>
-                <div class="sr-desc">Customize Reefy's pixel size freely (64px – 240px) across Welcome Stage and IDE roaming.</div>
+                <div class="sr-desc">Adjust Reefy's display size (64px – 240px).</div>
               </div>
               <div class="sr-right" style="flex-direction:column;align-items:flex-end;gap:7px">
                 <div style="display:flex;align-items:center;gap:8px">
@@ -1077,7 +1089,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
           </div>
 
-          <h2 class="sub-heading">Live Preview &amp; Wardrobe</h2>
+          <h2 class="sub-heading">Preview &amp; Wardrobe</h2>
           <div class="setting-card setting-card-pad">
             <div class="reefy-stage-card">
               <div class="reefy-canvas-box">
@@ -1085,8 +1097,8 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
               </div>
               <div class="reefy-stage-meta">
                 <div>
-                  <div style="font-size:14px;font-weight:700;color:var(--text-bright)">Reefy · True Layered Paper-Doll Rig</div>
-                  <div style="font-size:12px;color:var(--muted);margin-top:2px" id="reefyPreviewStatus">Left-click to poke, right-click to feed or headpat, drag to move, double-click to revive when offline.</div>
+                  <div style="font-size:14px;font-weight:700;color:var(--text-bright)">Reefy Preview</div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:2px" id="reefyPreviewStatus">Left-click to poke, right-click to feed or headpat, drag to move.</div>
                 </div>
                 <div class="pill-grid" id="reefyDemoStates">
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="idle_stand">Idle</button>
@@ -1116,8 +1128,8 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
 
             <div class="setting-row" style="padding:10px 0;border-top:1px solid var(--border);margin-top:6px">
               <div class="sr-left">
-                <div class="sr-title" style="font-size:13px">Sync Hair &amp; Accents with IDE Coral RGB</div>
-                <div class="sr-desc">Automatically adapts Reefy's coral horns &amp; hair highlights to your active IDE theme accent.</div>
+                <div class="sr-title" style="font-size:13px">Sync Accent with IDE Theme</div>
+                <div class="sr-desc">Match Reefy's highlights to your active IDE accent color.</div>
               </div>
               <div class="sr-right">
                 <label class="switch">
@@ -1129,8 +1141,8 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
 
             <div class="field" style="margin-top:10px;margin-bottom:0">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-                <label style="margin:0">5-Channel Part Recoloring (Zero-Bleed Cel)</label>
-                <button type="button" class="btn sm" id="btnResetReefyColors">Reset Part Colors</button>
+                <label style="margin:0">Custom Part Colors</label>
+                <button type="button" class="btn sm" id="btnResetReefyColors">Reset Colors</button>
               </div>
               <div class="part-colors-grid">
                 <label class="part-color-box"><span>Hair</span><input type="color" class="reefy-part-color" data-part="hair" value="#ff3b7f" /></label>
@@ -1146,10 +1158,10 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: MODELS & ORCHESTRATOR -->
         <section class="sec-pane" id="sec-models">
           <h1 class="sec-title">Models</h1>
-          <p class="sec-sub">Configure the dual-model Orchestrator virtual model and per-model thinking effort defaults. Single models stay 100% sticky for maximum KV cache reuse.</p>
+          <p class="sec-sub">Set Orchestrator models and per-model thinking effort.</p>
 
           <h2 class="sub-heading">Orchestrator Model</h2>
-          <p class="sub-desc">Active only when you select <strong>Orchestrator</strong> in the Model Picker. Planner handles architecture &amp; automatically takes back control to re-plan if Executor hits 2 consecutive errors.</p>
+          <p class="sub-desc">Used when <strong>Orchestrator</strong> is selected: Planner designs, Executor runs tools.</p>
           <div class="setting-card setting-card-pad">
             <div class="grid-2">
               <div class="field">
@@ -1199,7 +1211,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: API KEYS (TOP = INPUT FORM, BOTTOM = CONNECTED KEYS LIST) -->
         <section class="sec-pane" id="sec-keys">
           <h1 class="sec-title">API Keys</h1>
-          <p class="sec-sub">Add provider keys encrypted locally in the Windows DPAPI vault. Models are discovered and configured automatically.</p>
+          <p class="sec-sub">Keys are stored encrypted locally. Models load automatically.</p>
 
           <h2 class="sub-heading">Add API Key</h2>
           <div class="setting-card setting-card-pad" id="keyInputCard">
@@ -1244,15 +1256,14 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: PERMISSIONS -->
         <section class="sec-pane" id="sec-permissions">
           <h1 class="sec-title">Permissions</h1>
-          <p class="sec-sub">Control what the agent can access and execute without asking for approval.</p>
+          <p class="sec-sub">Control tool access and approval prompts.</p>
 
           <h2 class="sub-heading">Global Permissions</h2>
-          <p class="sub-desc">Configure default execution autonomy and local tool guardrails.</p>
           <div class="setting-card">
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Permission preset</div>
-                <div class="sr-desc">Controls whether file edits and commands execute autonomously or ask for review.</div>
+                <div class="sr-desc">Choose whether edits and commands run automatically or ask first.</div>
               </div>
               <div class="sr-right">
                 <select id="permPresetSelect" style="min-width:170px">
@@ -1265,7 +1276,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             <div class="setting-row">
               <div class="sr-left">
                 <div class="sr-title">Shell &amp; Windows PC tools</div>
-                <div class="sr-desc">Allow running terminal commands, mouse/keyboard control, and screen OCR.</div>
+                <div class="sr-desc">Allow terminal commands, GUI actions, and screen OCR.</div>
               </div>
               <div class="sr-right">
                 <label class="switch" data-tip="Toggle local shell &amp; PC automation">
@@ -1276,8 +1287,8 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             </div>
             <div class="setting-row">
               <div class="sr-left">
-                <div class="sr-title">Ask clarifying questions before execution</div>
-                <div class="sr-desc">Agent can display interactive choice cards when requirements are ambiguous or destructive.</div>
+                <div class="sr-title">Clarifying questions</div>
+                <div class="sr-desc">Allow the agent to ask quick questions before acting.</div>
               </div>
               <div class="sr-right">
                 <span class="badge ok">Enabled</span>
@@ -1289,7 +1300,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         <!-- SECTION: TOOLS & MCP -->
         <section class="sec-pane" id="sec-tools">
           <h1 class="sec-title">Tools &amp; MCP</h1>
-          <p class="sec-sub">Manage offline OCR, local skills, external MCP servers, recipes, and scheduled tasks.</p>
+          <p class="sec-sub">Manage local tools, MCP servers, skills, recipes, and schedules.</p>
 
           <h2 class="sub-heading">Local Runtime Engine</h2>
           <div class="setting-card" id="toolsEngineCard"></div>
@@ -2207,6 +2218,9 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
           $("navFootSub").textContent = "v" + B.BRAND.version;
         }
         if ($("setBudget")) $("setBudget").value = String(caps.daily_budget_usd ?? 5.0);
+        if ($("setPromptDeliveryMode")) {
+          $("setPromptDeliveryMode").value = caps.prompt_delivery_mode === "direct" ? "direct" : "queue";
+        }
         if ($("setSttLang") && caps.stt_language) $("setSttLang").value = caps.stt_language;
         if ($("setNotifyOnComplete")) $("setNotifyOnComplete").checked = caps.notify_on_complete !== false;
         if ($("setNotifySound")) $("setNotifySound").checked = caps.notify_sound !== false;
@@ -2343,6 +2357,13 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         }
       }
 
+      if ($("setPromptDeliveryMode")) {
+        $("setPromptDeliveryMode").addEventListener("change", () => {
+          const mode = $("setPromptDeliveryMode").value === "direct" ? "direct" : "queue";
+          vscode.postMessage({ type: "saveSettings", silent: true, settings: { prompt_delivery_mode: mode } });
+          showToast(mode === "direct" ? "Prompts will send directly into active runs" : "Prompts will queue while agent is busy");
+        });
+      }
       if ($("setNotifyOnComplete")) {
         $("setNotifyOnComplete").addEventListener("change", () => {
           const on = $("setNotifyOnComplete").checked;
@@ -2369,6 +2390,7 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
           type: "saveSettings",
           settings: {
             daily_budget_usd: Number($("setBudget").value) || 5.0,
+            prompt_delivery_mode: $("setPromptDeliveryMode") ? $("setPromptDeliveryMode").value : "queue",
             allow_worker_shell: $("setAllowShell").checked,
             stt_language: $("setSttLang") ? $("setSttLang").value : "auto",
             notify_on_complete: $("setNotifyOnComplete") ? $("setNotifyOnComplete").checked : true,

@@ -31,7 +31,7 @@ const brand = require(path.join(EXT_DIR, "brand.js"));
 const modelIcons = require(path.join(EXT_DIR, "model_icons.js"));
 const iconEngine = require(path.join(EXT_DIR, "icon_engine.js"));
 assert.equal(brand.BRAND.name, "Reef");
-assert.equal(brand.BRAND.version, "1.5.2", "Brand version must be 1.5.2");
+assert.equal(brand.BRAND.version, "1.5.3", "Brand version must be 1.5.3");
 // Verify Custom Background (WCAG auto Dark/Light surface ladder) & Pixel 2D Style
 const customDarkBg = brand.resolveTheme("obsidian", "#ff3b7f", "#0b1220", "standard");
 assert.equal(customDarkBg.bg, "#0b1220");
@@ -985,7 +985,7 @@ assert.ok(bootSpHtml.includes('id="reef-settings-bootstrap"') && bootSpHtml.incl
 // Ensure third-party provider brand never leaks into Settings footer, Models list, or Model Popover quota card
 const spSrc = fs.readFileSync(path.join(EXT_DIR, "settings_panel.js"), "utf8");
 const wvSrc = fs.readFileSync(path.join(EXT_DIR, "webview.js"), "utf8");
-assert.ok(spSrc.includes('"v" + B.BRAND.version') && !spSrc.includes('"Connected · v"') && !spSrc.includes('caps.orchestrator_provider || "Connected"'), "Settings footer must show only version v1.5.2 (no Connected text or third-party brand)");
+assert.ok(spSrc.includes('"v" + B.BRAND.version') && !spSrc.includes('"Connected · v"') && !spSrc.includes('caps.orchestrator_provider || "Connected"'), "Settings footer must show only version v1.5.3 (no Connected text or third-party brand)");
 assert.ok(extSrc.includes("settings-gear-dark.svg") && extSrc.includes("panel.iconPath"), "Reef Settings editor tab must set gear iconPath");
 assert.ok(wvSrc.includes("<span>API Quota</span>") && !wvSrc.includes('caps.orchestrator_provider) || "API Quota"'), "Model Popover quota card must show brand-free API Quota");
 assert.ok(wvSrc.includes('class="mpop-title-col"') && wvSrc.includes('class="mpop-eff-sub"'), "Model row must place Effort below title on collapsed rows so model name never truncates");
@@ -1002,4 +1002,59 @@ assert.ok(wvSrc.includes("SPECIAL_MENTIONS") && wvSrc.includes('id: "problems"')
 assert.ok(spSrc.includes('id="btnTestAllMcp"') && spSrc.includes("test-mcp-btn") && spSrc.includes("mcp-preset-env") && spSrc.includes('id="mcpNewEnv"'), "MCP Hub UI must support Test/Health live badges and ENV inputs");
 assert.ok(spSrc.includes('id="btnNewRecipe"') && spSrc.includes('id="btnNewSchedule"') && spSrc.includes('id="recipeEditorBox"') && spSrc.includes('id="schedEditorBox"'), "Settings Tools tab must provide inline New Recipe and New Schedule forms");
 
-console.log("ALL REEF v1.5.2 WORKBENCH, REEFY MASCOT SDK v6.5, WS BRIDGE, CUSTOM BG, PIXEL 2D STYLE, H-01..H-03, U-13..U-15, FIM & HUNK REVIEW TESTS PASSED (100%)");
+// 23. v1.5.3 Reliability & Steering: Stop force-abort watchdog, interactive Queue (Send now / Edit / Remove), Direct mode setting, & steering_applied inline bubble
+assert.ok(spSrc.includes('id="setPromptDeliveryMode"') && spSrc.includes('prompt_delivery_mode'), "Settings General tab must include Queue/Direct prompt delivery mode selector");
+assert.ok(wvSrc.includes("queue-send-now") && wvSrc.includes("queue-edit-btn") && wvSrc.includes("steerItemNow") && wvSrc.includes('d.event === "steering_applied"'), "Webview must support interactive queued prompts with Send now mid-turn steering and inline steer bubble");
+assert.ok(extSrc.includes('case "steerPrompt"') && extSrc.includes("forceStopTimer") && extSrc.includes("_activeRuns"), "Extension must wire steerPrompt RPC and guaranteed 1.5s force-abort watchdog on cancelJob");
+assert.ok(wvSrc.includes("state.stopping") && wvSrc.includes("syncBusyButtons"), "Stop button must show Stopping... feedback and allow force cancel on second click");
+
+// Behavioral VM test for Queue vs Direct steering & Stop keeping queued items intact
+elements.get("btnNewChat").click();
+posted.length = 0;
+elements.get("promptInput").value = "Long running refactor task";
+elements.get("btnSend").click();
+assert.ok(posted.some((m) => m.type === "sendPrompt" && m.prompt === "Long running refactor task"));
+// While busy in default Queue mode, sending another prompt adds to #queueBar with Send now button
+elements.get("promptInput").value = "Also update unit tests";
+elements.get("btnSend").click();
+assert.ok(elements.get("queueBar").classList.contains("show"), "Sending while busy in Queue mode must populate #queueBar");
+assert.ok(elements.get("queueBar").innerHTML.includes("Also update unit tests") && elements.get("queueBar").innerHTML.includes("queue-send-now"), "Queued item must show Send now action");
+// Receiving steering_applied renders live mid-turn notice without wiping current work
+dispatch({ type: "reefEvent", data: { event: "steering_applied", queue_item_id: "q_test_1", prompt: "Also update unit tests", read_files: [] } });
+assert.ok(elements.get("pane-chat").innerHTML.includes("steer-inline-bubble") && elements.get("pane-chat").innerHTML.includes("Sent mid-turn"), "steering_applied must render visible mid-turn steer bubble");
+// Clicking Stop transitions to Stopping... and sends cancelJob, then runError clears busy while keeping queue intact
+posted.length = 0;
+elements.get("btnStop").click();
+assert.ok(posted.some((m) => m.type === "cancelJob" && !m.force), "First Stop click must post graceful cancelJob");
+elements.get("btnStop").click();
+assert.ok(posted.some((m) => m.type === "cancelJob" && m.force === true), "Second Stop click while stopping must escalate to force cancelJob");
+dispatch({ type: "runError", error: "Cancelled by user" });
+assert.ok(elements.get("queueBar").classList.contains("show") && elements.get("queueBar").innerHTML.includes("Also update unit tests"), "Stopping an active run must keep queued prompts intact for user to send or edit");
+// Switch to Direct mode -> sending while busy posts steerPrompt immediately
+dispatch({ type: "status", online: true, caps: { prompt_delivery_mode: "direct" } });
+posted.length = 0;
+elements.get("promptInput").value = "Start second task";
+elements.get("btnSend").click();
+elements.get("promptInput").value = "Use async channels instead";
+elements.get("btnSend").click();
+assert.ok(posted.some((m) => m.type === "steerPrompt" && m.prompt === "Use async channels instead"), "Direct mode while busy must immediately post steerPrompt");
+dispatch({ type: "runDone", result: { final_text: "Done.", model: "deepseek/deepseek-v4.1-flash-1214" } });
+
+// 24. v1.5.3 Defense-in-depth: raw <ask_user> XML fallback renders as interactive card + scroll stability invariants
+assert.ok(cssSrc.includes("overflow-anchor: none"), "Chat pane MUST set overflow-anchor: none to prevent Blink scroll jumps");
+assert.ok(wvSrc.includes("chat-turn-slot") && wvSrc.includes("lastKnownScrollTop") && wvSrc.includes("parseInlineAskUserXml"), "Webview must reconcile chat turn slots incrementally and normalize raw <ask_user> XML");
+elements.get("btnNewChat").click();
+elements.get("promptInput").value = "Plan upgrade";
+elements.get("btnSend").click();
+dispatch({
+  type: "runDone",
+  result: {
+    final_text: "Cần bạn chốt 1 điểm:\n\n<ask_user>\n<question>Ý bạn là file nào?</question>\n<options>\n<option>src/core.lua</option>\n<option>loader.lua</option>\n</options>\n</ask_user>",
+    model: "deepseek/deepseek-v4.1-flash-1214",
+  },
+});
+const xmlNormalizedHtml = elements.get("pane-chat").innerHTML;
+assert.ok(xmlNormalizedHtml.includes('class="ask-card"') && xmlNormalizedHtml.includes("src/core.lua"), "Raw <ask_user> XML fallback must render as interactive .ask-card");
+assert.ok(!xmlNormalizedHtml.includes("&lt;ask_user&gt;") && !xmlNormalizedHtml.includes("<question>"), "Raw <ask_user> XML tags must NEVER leak into rendered chat text");
+
+console.log("ALL REEF v1.5.3 WORKBENCH, STOP WATCHDOG, LIVE STEERING QUEUE, REEFY SDK v6.5, PIXEL 2D, FIM & HUNK REVIEW TESTS PASSED (100%)");

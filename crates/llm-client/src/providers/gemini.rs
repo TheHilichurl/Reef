@@ -167,7 +167,11 @@ impl LlmProvider for GeminiApiProvider {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok());
-                let body = resp.text().await.unwrap_or_default();
+                let body = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+                    t = resp.text() => t.unwrap_or_default(),
+                };
                 return Err(LlmError::ApiStatus {
                     status: status.as_u16(),
                     body,

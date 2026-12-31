@@ -211,6 +211,10 @@ fn default_stt_language() -> String {
     "auto".to_string()
 }
 
+fn default_prompt_delivery_mode() -> String {
+    "queue".to_string()
+}
+
 fn default_max_subagent_turns() -> u32 {
     24
 }
@@ -455,6 +459,9 @@ pub struct SystemConfig {
     pub daily_budget_usd: f64,
     #[serde(default = "default_stt_language")]
     pub stt_language: String,
+    /// Behavior when user submits a prompt while agent is busy: `"queue"` (default) or `"direct"` (live steer).
+    #[serde(default = "default_prompt_delivery_mode")]
+    pub prompt_delivery_mode: String,
     /// Show notification when an agent task completes or requests input (toggleable in Settings).
     #[serde(default = "default_true")]
     pub notify_on_complete: bool,
@@ -547,6 +554,7 @@ impl Default for SystemConfig {
             compaction_context_ratio: default_compaction_ratio(),
             daily_budget_usd: default_daily_budget_usd(),
             stt_language: default_stt_language(),
+            prompt_delivery_mode: default_prompt_delivery_mode(),
             notify_on_complete: true,
             notify_sound: true,
             image_model: String::new(),

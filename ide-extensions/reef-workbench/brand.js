@@ -7,7 +7,7 @@
     name: "Reef",
     short: "Reef",
     tagline: "Local-First AI IDE",
-    version: "1.5.2",
+    version: "1.5.3",
   };
 
   // Exact organic coral silhouette path (viewBox 0 0 40 40)

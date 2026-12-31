@@ -211,14 +211,24 @@ body.reef-style-pixel .monaco-workbench .part.editor > .content .editor-group-co
         if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
             if let Some(obj) = val.as_object_mut() {
                 let mut changed = false;
-                if obj.get("nameShort").and_then(Value::as_str) != Some("Reef") {
-                    obj.insert("nameShort".into(), json!("Reef"));
-                    obj.insert("nameLong".into(), json!("Reef"));
-                    obj.insert("applicationName".into(), json!("reef"));
-                    obj.insert("dataFolderName".into(), json!(".reef"));
-                    obj.insert("win32DirName".into(), json!("Reef"));
-                    obj.insert("win32NameVersion".into(), json!("Reef"));
-                    changed = true;
+                let desired_fields = [
+                    ("nameShort", "Reef"),
+                    ("nameLong", "Reef"),
+                    ("applicationName", "reef"),
+                    ("dataFolderName", ".reef"),
+                    ("urlProtocol", "reef"),
+                    ("win32DirName", "Reef"),
+                    ("win32NameVersion", "Reef"),
+                    ("win32AppUserModelId", "Reef.IDE"),
+                    ("win32MutexName", "reef"),
+                    ("win32RegValueName", "Reef"),
+                    ("win32ShellNameShort", "Reef"),
+                ];
+                for (k, v) in desired_fields {
+                    if obj.get(k).and_then(Value::as_str) != Some(v) {
+                        obj.insert(k.into(), json!(v));
+                        changed = true;
+                    }
                 }
                 if let Some(ck) = obj.get_mut("checksums").and_then(Value::as_object_mut) {
                     if let Some(hash) = patched_css_hash.as_deref() {
@@ -255,11 +265,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataDir = path.resolve(__dirname, "..", "..", "..", "data");
+const rtRoot = path.resolve(__dirname, "..", "..", "..");
+const dataDir = path.join(rtRoot, "data");
 const signalPath = path.join(dataDir, "reef-icon-signal.json");
 const reefyBridgePath = path.join(dataDir, "reefy-bridge.json");
 const fallbackIco = path.join(dataDir, "reef-app.ico");
 const fallbackPng = path.join(dataDir, "reef-app.png");
+const win32CodeIco = path.resolve(__dirname, "..", "resources", "win32", "code.ico");
+const appAssetIco = path.resolve(rtRoot, "..", "assets", "reef-icon.ico");
+const appAssetPng = path.resolve(rtRoot, "..", "assets", "reef-icon.png");
+
+try {
+  if (process.platform === "win32" && typeof app.setAppUserModelId === "function") {
+    app.setAppUserModelId("Reef.IDE");
+  }
+} catch {}
 
 function resolveIconCandidates() {
   const out = [];
@@ -270,8 +290,9 @@ function resolveIconCandidates() {
       if (sig && sig.pngPath && fs.existsSync(sig.pngPath)) out.push(sig.pngPath);
     }
   } catch {}
-  if (fs.existsSync(fallbackIco)) out.push(fallbackIco);
-  if (fs.existsSync(fallbackPng)) out.push(fallbackPng);
+  for (const p of [fallbackIco, fallbackPng, win32CodeIco, appAssetIco, appAssetPng]) {
+    if (p && fs.existsSync(p) && !out.includes(p)) out.push(p);
+  }
   return out;
 }
 

@@ -11224,14 +11224,20 @@ async fn run_hidden_powershell(script: &str, timeout_sec: u64) -> Result<String,
         "Bypass",
         "-EncodedCommand",
         &encoded,
-    ]);
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let fut = cmd.output();
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), fut).await {
+    let child = cmd.spawn().map_err(|e| format!("spawn powershell failed: {e}"))?;
+    let mut tree_guard = ChildProcessTreeGuard::new(child.id());
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), child.wait_with_output()).await {
         Ok(Ok(out)) => {
+            tree_guard.disarm();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if out.status.success() {
@@ -11240,8 +11246,44 @@ async fn run_hidden_powershell(script: &str, timeout_sec: u64) -> Result<String,
                 Err(if !stderr.is_empty() { stderr } else { stdout })
             }
         }
-        Ok(Err(e)) => Err(format!("spawn powershell failed: {e}")),
+        Ok(Err(e)) => {
+            tree_guard.disarm();
+            Err(format!("powershell failed: {e}"))
+        }
         Err(_) => Err(format!("powershell timed out after {timeout_sec}s")),
+    }
+}
+
+/// RAII guard that terminates an entire Windows child process tree (`taskkill /T /F`)
+/// whenever a shell command future is dropped early (e.g. user clicked Stop via `tokio::select!`)
+/// or hits its timeout, preventing orphan/zombie PowerShell/Python/Node child processes.
+struct ChildProcessTreeGuard {
+    pid: Option<u32>,
+}
+
+impl ChildProcessTreeGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ChildProcessTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(pid) = self.pid.take() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 }
 
@@ -12971,9 +13013,11 @@ pub async fn run_cmd_with_shell(
         }
     };
     let child_pid = child.id();
+    let mut tree_guard = ChildProcessTreeGuard::new(child_pid);
     let timeout = tokio::time::Duration::from_secs(timeout_sec.max(5));
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => {
+            tree_guard.disarm();
             let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !stderr.trim().is_empty() {
@@ -12991,14 +13035,18 @@ pub async fn run_cmd_with_shell(
                 duration_ms: start.elapsed().as_millis() as u64,
             }
         }
-        Ok(Err(err)) => VerifyResult {
-            command: trimmed.to_string(),
-            passed: false,
-            exit_code: -1,
-            output_excerpt: format!("command execution error: {err}"),
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+        Ok(Err(err)) => {
+            tree_guard.disarm();
+            VerifyResult {
+                command: trimmed.to_string(),
+                passed: false,
+                exit_code: -1,
+                output_excerpt: format!("command execution error: {err}"),
+                duration_ms: start.elapsed().as_millis() as u64,
+            }
+        }
         Err(_) => {
+            tree_guard.disarm();
             #[cfg(windows)]
             if let Some(pid) = child_pid {
                 use std::os::windows::process::CommandExt;

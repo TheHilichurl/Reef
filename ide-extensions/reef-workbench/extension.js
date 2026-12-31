@@ -101,7 +101,7 @@ function isPathInsideRoot(candidatePath, allowedRoot) {
   }
 }
 
-function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride) {
+function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride, abortCtrl) {
   const isLongTask =
     toolName === "agent_run" ||
     toolName === "spawn_agents" ||
@@ -120,12 +120,31 @@ function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride) {
 
   const attemptOnce = () =>
     new Promise((resolve, reject) => {
+      if (abortCtrl && abortCtrl.aborted) {
+        const err = new Error("Cancelled by user");
+        err._cancelled = true;
+        reject(err);
+        return;
+      }
       const sock = net.createConnection(targetPipe);
       let buf = "";
       let settled = false;
       let connected = false;
       const reqId = Math.floor(Math.random() * 1000000) + 10;
       let timer = null;
+
+      if (abortCtrl && typeof abortCtrl === "object") {
+        abortCtrl._abortSocket = () => {
+          if (!settled) {
+            settled = true;
+            if (timer) clearTimeout(timer);
+            try { sock.destroy(); } catch {}
+            const err = new Error("Cancelled by user");
+            err._cancelled = true;
+            reject(err);
+          }
+        };
+      }
 
       const armIdleTimer = () => {
         if (timer) clearTimeout(timer);
@@ -223,6 +242,9 @@ function callMcpPipe(toolName, args, onNotification, timeoutMs, pipeOverride) {
       try {
         return await attemptOnce();
       } catch (err) {
+        if ((err && err._cancelled) || (abortCtrl && abortCtrl.aborted)) {
+          throw err;
+        }
         const retryablePipe =
           err &&
           (err._beforeConnect ||
@@ -664,6 +686,7 @@ class ReefWorkbenchHost {
     this._uiDriverServer = null;
     this._driverPending = new Map();
     this._driverRuns = new Map();
+    this._activeRuns = new Map();
     this._latestDriverRun = null;
     const diskCfg = readSystemConfigSync(resolveConfigRoot());
     const storedCaps =
@@ -2813,6 +2836,25 @@ Write-Output ("OK:" + $w + "x" + $ht)
             driverActive && msg._driverExtra && typeof msg._driverExtra === "object"
               ? msg._driverExtra
               : {};
+          const runAbortCtrl = {
+            aborted: false,
+            _abortSocket: null,
+            forceStopTimer: null,
+            pipeName: effectivePipe,
+            abort() {
+              this.aborted = true;
+              if (this.forceStopTimer) {
+                clearTimeout(this.forceStopTimer);
+                this.forceStopTimer = null;
+              }
+              if (typeof this._abortSocket === "function") {
+                try { this._abortSocket(); } catch {}
+              }
+            },
+          };
+          if (msg.sessionId) {
+            this._activeRuns.set(msg.sessionId, runAbortCtrl);
+          }
           try {
             const result = await callMcpPipe(
               "agent_run",
@@ -2851,8 +2893,13 @@ Write-Output ("OK:" + $w + "x" + $ht)
                 }
               },
               undefined,
-              effectivePipe
+              effectivePipe,
+              runAbortCtrl
             );
+            if (msg.sessionId && this._activeRuns.get(msg.sessionId) === runAbortCtrl) {
+              if (runAbortCtrl.forceStopTimer) clearTimeout(runAbortCtrl.forceStopTimer);
+              this._activeRuns.delete(msg.sessionId);
+            }
             this._reefyBusy = false;
             this._reefyOffline = false;
             const hasApplied = result && Array.isArray(result.applied_files) && result.applied_files.length > 0;
@@ -2910,6 +2957,10 @@ Write-Output ("OK:" + $w + "x" + $ht)
               this.broadcastTelemetry(10);
             }, 600);
           } catch (e) {
+            if (msg.sessionId && this._activeRuns.get(msg.sessionId) === runAbortCtrl) {
+              if (runAbortCtrl.forceStopTimer) clearTimeout(runAbortCtrl.forceStopTimer);
+              this._activeRuns.delete(msg.sessionId);
+            }
             this._reefyBusy = false;
             const errMsg = String((e && e.message) || e || "");
             const isCancel = /cancel/i.test(errMsg);
@@ -2957,11 +3008,83 @@ Write-Output ("OK:" + $w + "x" + $ht)
           break;
         }
         case "cancelJob": {
+          const sid = String(msg.sessionId || "").trim();
+          const activeHandle = sid ? this._activeRuns.get(sid) : null;
           const cancelPipe =
-            process.env.REEF_UI_DRIVER_PORT && this._latestDriverRun && this._latestDriverRun.pipeName
+            (activeHandle && activeHandle.pipeName) ||
+            (process.env.REEF_UI_DRIVER_PORT && this._latestDriverRun && this._latestDriverRun.pipeName
               ? this._latestDriverRun.pipeName
-              : undefined;
-          await callMcpPipe("cancel_job", { session_id: msg.sessionId }, null, 5000, cancelPipe);
+              : undefined);
+          // 1. Arm hard 1.5s failsafe watchdog so UI NEVER remains stuck if daemon or tool stalls
+          if (activeHandle && !activeHandle.forceStopTimer) {
+            activeHandle.forceStopTimer = setTimeout(() => {
+              if (this._activeRuns.get(sid) === activeHandle) {
+                activeHandle.abort();
+              }
+            }, 1500);
+          }
+          // 2. If user clicked Stop a second time while already stopping, abort the pipe immediately
+          if (msg.force && activeHandle) {
+            activeHandle.abort();
+          }
+          try {
+            const res = await callMcpPipe("cancel_job", { session_id: sid }, null, 4000, cancelPipe);
+            if (!res || !res.cancelled) {
+              // Early race or detached run — if still active after 400ms, force-abort socket to trigger conn_cancel
+              if (activeHandle && !activeHandle.aborted) {
+                setTimeout(() => {
+                  if (this._activeRuns.get(sid) === activeHandle) activeHandle.abort();
+                }, 400);
+              } else if (!activeHandle) {
+                // No active run tracked in extension — release webview UI cleanly
+                this.safePost(webview, { type: "runError", error: "Cancelled by user" });
+              }
+            }
+          } catch {
+            if (activeHandle) {
+              activeHandle.abort();
+            } else {
+              this.safePost(webview, { type: "runError", error: "Cancelled by user" });
+            }
+          }
+          break;
+        }
+        case "steerPrompt": {
+          const sid = String(msg.sessionId || "").trim();
+          const activeHandle = sid ? this._activeRuns.get(sid) : null;
+          const steerPipe =
+            (activeHandle && activeHandle.pipeName) ||
+            (process.env.REEF_UI_DRIVER_PORT && this._latestDriverRun && this._latestDriverRun.pipeName
+              ? this._latestDriverRun.pipeName
+              : undefined);
+          try {
+            const res = await callMcpPipe(
+              "steer_run",
+              {
+                session_id: sid,
+                prompt: String(msg.prompt || ""),
+                queue_item_id: msg.queueItemId || undefined,
+                read_files: Array.isArray(msg.readFiles) ? msg.readFiles : [],
+                images: Array.isArray(msg.images) ? msg.images : [],
+              },
+              null,
+              8000,
+              steerPipe
+            );
+            this.safePost(webview, {
+              type: "steerAccepted",
+              queueItemId: msg.queueItemId || null,
+              prompt: String(msg.prompt || ""),
+              injected: !!(res && res.injected),
+            });
+          } catch {
+            this.safePost(webview, {
+              type: "steerAccepted",
+              queueItemId: msg.queueItemId || null,
+              prompt: String(msg.prompt || ""),
+              injected: false,
+            });
+          }
           break;
         }
         case "compactSession": {

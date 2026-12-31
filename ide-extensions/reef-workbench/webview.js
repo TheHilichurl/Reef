@@ -183,6 +183,10 @@
       mascot_part_colors: {},
     },
     busy: false,
+    stopping: false,
+    promptDeliveryMode: "queue",
+    lastKnownScrollTop: 0,
+    _lastPaneClientHeight: 0,
     sessionId: "sess_" + Date.now().toString(36),
     sessionTitle: "New conversation",
     sessions: [],
@@ -1247,13 +1251,52 @@
     if (!bar) return;
     if (!state.queuedPrompts.length) {
       bar.classList.remove("show");
+      bar.innerHTML = "";
       return;
     }
-    const next = state.queuedPrompts[0];
+    const modeLabel = state.promptDeliveryMode === "direct" ? "Direct" : "Queue";
+    const rowsHtml = state.queuedPrompts
+      .map((item, idx) => {
+        const txt = typeof item === "string" ? item : item.text || "";
+        const id = typeof item === "string" ? "q_" + idx : item.id || "q_" + idx;
+        const sending = typeof item === "object" && !!item.sending;
+        const extraFiles = typeof item === "object" && Array.isArray(item.files) ? item.files.length : 0;
+        const extraImgs = typeof item === "object" && Array.isArray(item.images) ? item.images.length : 0;
+        const attBadge = extraFiles + extraImgs > 0 ? ` [+${extraFiles + extraImgs}]` : "";
+        return `<div class="queue-item${sending ? " sending" : ""}" data-qid="${esc(id)}">
+          <span class="queue-item-text" title="${esc(txt)}">${idx + 1}. ${esc(txt.slice(0, 88))}${esc(attBadge)}</span>
+          <span class="queue-item-actions">
+            ${state.busy ? `<button type="button" class="queue-send-now" data-qid="${esc(id)}" ${sending ? "disabled" : ""} data-tip="Send into active run without forgetting current task">${sending ? "Sending..." : "Send now"}</button>` : ""}
+            <button type="button" class="queue-edit-btn" data-qid="${esc(id)}" data-tip="Edit prompt">Edit</button>
+            <button type="button" class="attach-file-rm queue-rm-btn" data-qid="${esc(id)}" title="Remove from queue">×</button>
+          </span>
+        </div>`;
+      })
+      .join("");
     bar.innerHTML = `
-      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Queued (${state.queuedPrompts.length}): ${esc(next.slice(0, 72))}</span>
-      <button class="attach-file-rm" id="btnClearQueue" title="Cancel queued message">×</button>`;
+      <div class="queue-head">
+        <span class="queue-head-title">Queued (${state.queuedPrompts.length})</span>
+        <span style="display:inline-flex;align-items:center;gap:6px">
+          <button type="button" class="queue-mode-chip" id="btnQueueModeSwitch" data-tip="Switch between Queue and Direct mid-turn mode">Mode: ${esc(modeLabel)}</button>
+          <button type="button" class="attach-file-rm" id="btnClearQueue" title="Clear all queued messages">×</button>
+        </span>
+      </div>
+      ${rowsHtml}`;
     bar.classList.add("show");
+    const modeBtn = $("btnQueueModeSwitch");
+    if (modeBtn) {
+      modeBtn.addEventListener("click", () => {
+        const nextMode = state.promptDeliveryMode === "direct" ? "queue" : "direct";
+        state.promptDeliveryMode = nextMode;
+        vscode.postMessage({
+          type: "saveSettings",
+          silent: true,
+          settings: { prompt_delivery_mode: nextMode },
+        });
+        syncBusyButtons();
+        renderQueueBar();
+      });
+    }
     const cBtn = $("btnClearQueue");
     if (cBtn) {
       cBtn.addEventListener("click", () => {
@@ -1261,6 +1304,79 @@
         renderQueueBar();
       });
     }
+    if (typeof bar.querySelectorAll === "function") {
+      bar.querySelectorAll(".queue-send-now").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const qid = btn.dataset.qid;
+          const found = state.queuedPrompts.find((it) => (typeof it === "object" ? it.id : "") === qid);
+          if (found) steerItemNow(found);
+        });
+      });
+      bar.querySelectorAll(".queue-edit-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const qid = btn.dataset.qid;
+          const idx = state.queuedPrompts.findIndex((it, i) => (typeof it === "object" ? it.id : "q_" + i) === qid);
+          if (idx < 0) return;
+          const [removed] = state.queuedPrompts.splice(idx, 1);
+          const txt = typeof removed === "string" ? removed : removed.text || "";
+          if ($("promptInput")) {
+            $("promptInput").value = txt;
+            if (typeof $("promptInput").focus === "function") $("promptInput").focus();
+          }
+          renderQueueBar();
+        });
+      });
+      bar.querySelectorAll(".queue-rm-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const qid = btn.dataset.qid;
+          state.queuedPrompts = state.queuedPrompts.filter((it, i) => (typeof it === "object" ? it.id : "q_" + i) !== qid);
+          renderQueueBar();
+        });
+      });
+    }
+  }
+
+  function syncBusyButtons() {
+    const sendBtn = $("btnSend");
+    const stopBtn = $("btnStop");
+    if (sendBtn) {
+      sendBtn.style.display = "inline-flex";
+      const tip = !state.busy
+        ? "Send (Enter)"
+        : state.promptDeliveryMode === "direct"
+        ? "Send into active run (Enter)"
+        : "Add to queue (Enter)";
+      if (typeof sendBtn.setAttribute === "function") sendBtn.setAttribute("data-tip", tip);
+    }
+    if (stopBtn) {
+      stopBtn.style.display = state.busy ? "inline-flex" : "none";
+      if (stopBtn.classList) stopBtn.classList.toggle("stopping", !!state.stopping);
+      if (typeof stopBtn.setAttribute === "function") {
+        stopBtn.setAttribute("data-tip", state.stopping ? "Stopping... (click again to force stop)" : "Stop generation");
+      }
+    }
+  }
+
+  function steerItemNow(item) {
+    if (!item) return;
+    const text = typeof item === "string" ? item : item.text || "";
+    if (!text.trim()) return;
+    if (!state.busy) {
+      state.queuedPrompts = state.queuedPrompts.filter((x) => x !== item);
+      renderQueueBar();
+      sendPrompt(item);
+      return;
+    }
+    if (typeof item === "object") item.sending = true;
+    renderQueueBar();
+    vscode.postMessage({
+      type: "steerPrompt",
+      sessionId: state.sessionId,
+      queueItemId: typeof item === "object" ? item.id : null,
+      prompt: text,
+      readFiles: typeof item === "object" && Array.isArray(item.readFiles) ? item.readFiles : [],
+      images: typeof item === "object" && Array.isArray(item.images) ? item.images : [],
+    });
   }
 
   function getAllDiscoveredModels() {
@@ -2184,6 +2300,9 @@
         if (seg.kind === "speech" && String(seg.text || "").trim()) {
           return `<div class="ai-speech-bubble"><div class="md-body">${F.renderRichMarkdown(seg.text)}</div></div>`;
         }
+        if (seg.kind === "steer" && String(seg.text || "").trim()) {
+          return `<div class="steer-inline-bubble"><span class="steer-inline-tag">Sent mid-turn</span><div>${esc(seg.text)}</div></div>`;
+        }
         return "";
       })
       .join("");
@@ -2455,7 +2574,7 @@
       typeof requestAnimationFrame === "function" && m.displayedLen !== undefined
         ? Math.min(fullText.length, m.displayedLen)
         : fullText.length;
-    let bodyText = fullText.slice(0, shownTextLen);
+    let bodyText = stripInlineAskUserXmlForDisplay(fullText.slice(0, shownTextLen), true);
     if (m.askUser && (bodyText.trim().startsWith("[ASK_USER]") || bodyText.trim() === String(m.askUser.question || "").trim())) {
       bodyText = "";
     }
@@ -2572,11 +2691,253 @@
     </div>`;
   }
 
+  function parseInlineAskUserXml(rawText) {
+    const s = String(rawText || "");
+    const low = s.toLowerCase();
+    const start = low.indexOf("<ask_user");
+    if (start < 0) return null;
+    const chAfter = low.charAt(start + 9);
+    if (chAfter && !/[\s>]/.test(chAfter)) return null;
+    const openEnd = low.indexOf(">", start + 9);
+    if (openEnd < 0) return { incomplete: true, cleaned: s.slice(0, start).trimEnd() };
+    const closeIdx = low.indexOf("</ask_user>", openEnd + 1);
+    if (closeIdx < 0) return { incomplete: true, cleaned: s.slice(0, start).trimEnd() };
+    const openTag = s.slice(start, openEnd + 1);
+    const inner = s.slice(openEnd + 1, closeIdx).trim();
+    const before = s.slice(0, start).trimEnd();
+    const after = s.slice(closeIdx + 11).trimStart();
+    const cleaned = [before, after].filter(Boolean).join("\n\n");
+    let question = "";
+    let options = [];
+    let multiSelect = /multi_select\s*=\s*["']true["']/i.test(openTag);
+    if (inner.startsWith("{")) {
+      try {
+        const obj = JSON.parse(inner);
+        if (obj && typeof obj.question === "string") question = obj.question.trim();
+        if (obj && Array.isArray(obj.options)) options = obj.options.map((x) => String(x || "").trim()).filter(Boolean);
+        if (obj && typeof obj.multi_select === "boolean") multiSelect = obj.multi_select;
+      } catch {}
+    }
+    if (!question) {
+      const qm = inner.match(/<question[^>]*>([\s\S]*?)<\/question>/i);
+      if (qm) question = qm[1].trim();
+    }
+    if (!options.length) {
+      const reOpt = /<option[^>]*>([\s\S]*?)<\/option>/gi;
+      let om;
+      while ((om = reOpt.exec(inner)) !== null) {
+        const val = String(om[1] || "").trim();
+        if (val) options.push(val);
+      }
+    }
+    if (/<multi_select[^>]*>\s*true\s*<\/multi_select>/i.test(inner)) multiSelect = true;
+    return { incomplete: false, cleaned, question, options, multiSelect };
+  }
+
+  function stripInlineAskUserXmlForDisplay(rawText, hideIncomplete) {
+    const parsed = parseInlineAskUserXml(rawText);
+    if (!parsed) return String(rawText || "");
+    if (parsed.incomplete) return hideIncomplete ? parsed.cleaned : String(rawText || "");
+    return parsed.cleaned;
+  }
+
+  function bindChatTurnHandlers(scopeEl) {
+    if (!scopeEl) return;
+    bindMarkdownHandlers(scopeEl);
+    bindMediaAndWidgetHandlers(scopeEl);
+    bindActionRowHandlers(scopeEl);
+    const liveGroup = scopeEl.id === "liveActivityGroup" ? scopeEl : (scopeEl.querySelector ? scopeEl.querySelector("#liveActivityGroup") : $("liveActivityGroup"));
+    if (liveGroup && state.currentAssistant && !liveGroup._reefToggleBound) {
+      liveGroup._reefToggleBound = true;
+      liveGroup.addEventListener("toggle", () => {
+        if (state.currentAssistant && !state.currentAssistant._autoToggling) {
+          state.currentAssistant.userToggledOpen = !!liveGroup.open;
+        }
+      });
+    }
+    scopeEl.querySelectorAll(".edit-user-btn").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.busy) return;
+        state.editingUserIdx = Number(b.dataset.idx);
+        renderChat();
+        const ta = $("userEditTa");
+        if (ta && ta.focus) ta.focus();
+      })
+    );
+    scopeEl.querySelectorAll(".user-edit-cancel").forEach((b) =>
+      b.addEventListener("click", () => {
+        state.editingUserIdx = -1;
+        renderChat();
+      })
+    );
+    const submitEditedUserTurn = (idx, uturn) => {
+      const ta = $("userEditTa");
+      const nextPrompt = ta ? ta.value.trim() : "";
+      if (!nextPrompt) return;
+      const revChk = scopeEl.querySelector ? scopeEl.querySelector(".user-edit-revert-chk") : null;
+      let revertBackupIds = [];
+      if (revChk && revChk.checked && revChk.dataset.backups) {
+        try { revertBackupIds = JSON.parse(revChk.dataset.backups); } catch {}
+      }
+      state.editingUserIdx = -1;
+      state.messages = state.messages.slice(0, idx);
+      renderChat();
+      vscode.postMessage({
+        type: "rewindSession",
+        sessionId: state.sessionId,
+        userTurnIndex: uturn,
+        revertBackupIds,
+        resendPrompt: nextPrompt,
+      });
+    };
+    scopeEl.querySelectorAll(".user-edit-save").forEach((b) =>
+      b.addEventListener("click", () => submitEditedUserTurn(Number(b.dataset.idx), Number(b.dataset.uturn)))
+    );
+    const editTa = scopeEl.querySelector ? scopeEl.querySelector("#userEditTa") : $("userEditTa");
+    if (editTa) {
+      editTa.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          state.editingUserIdx = -1;
+          renderChat();
+        } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          const saveBtn = scopeEl.querySelector ? scopeEl.querySelector(".user-edit-save") : null;
+          if (saveBtn) submitEditedUserTurn(Number(saveBtn.dataset.idx), Number(saveBtn.dataset.uturn));
+        }
+      });
+    }
+    scopeEl.querySelectorAll(".copy-msg-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const msg = state.messages[Number(b.dataset.idx)];
+        if (msg) {
+          const copyContent =
+            msg.text ||
+            (Array.isArray(msg.segments)
+              ? msg.segments.filter((s) => s && s.kind === "speech" && s.text).map((s) => s.text).join("\n\n")
+              : "");
+          vscode.postMessage({ type: "copyText", text: copyContent });
+          b.innerHTML = ICONS.check;
+          setTimeout(() => { b.innerHTML = ICONS.copy; }, 1100);
+        }
+      })
+    );
+    scopeEl.querySelectorAll(".retry-msg-btn").forEach((b) =>
+      b.addEventListener("click", () => {
+        const idx = Number(b.dataset.idx);
+        for (let j = idx - 1; j >= 0; j--) {
+          if (state.messages[j] && state.messages[j].role === "user") {
+            sendPrompt(state.messages[j].promptText || state.messages[j].text);
+            break;
+          }
+        }
+      })
+    );
+    const submitSingleOther = (card) => {
+      if (!card) return;
+      const inp = card.querySelector(".ask-other-in");
+      const val = inp ? inp.value.trim() : "";
+      if (!val) return;
+      resolveAllAskCards(false, val.slice(0, 60));
+      sendPrompt(val);
+    };
+    const submitMultiCard = (card) => {
+      if (!card) return;
+      const checked = Array.from(card.querySelectorAll(".ask-chk:checked")).map((c) => c.value);
+      const inp = card.querySelector(".ask-other-in");
+      const other = inp ? inp.value.trim() : "";
+      if (other) checked.push(other);
+      if (!checked.length) return;
+      const joined = checked.join(", ");
+      resolveAllAskCards(false, joined.slice(0, 60));
+      sendPrompt("Selected options: " + joined);
+    };
+    const dismissAskCard = () => {
+      if (resolveAllAskCards(true, "")) {
+        renderChat();
+      }
+    };
+    scopeEl.querySelectorAll(".ask-opt").forEach((b) =>
+      b.addEventListener("click", () => {
+        const chosen = String(b.dataset.opt || "").trim();
+        if (!chosen) return;
+        resolveAllAskCards(false, chosen.slice(0, 60));
+        sendPrompt(chosen);
+      })
+    );
+    scopeEl.querySelectorAll(".ask-submit-other").forEach((b) =>
+      b.addEventListener("click", () => submitSingleOther(b.closest(".ask-card")))
+    );
+    scopeEl.querySelectorAll(".ask-submit-multi").forEach((b) =>
+      b.addEventListener("click", () => submitMultiCard(b.closest(".ask-card")))
+    );
+    scopeEl.querySelectorAll(".ask-skip-btn, .ask-dismiss-x").forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dismissAskCard();
+      })
+    );
+    scopeEl.querySelectorAll(".ask-other-in").forEach((inp) =>
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          const card = inp.closest(".ask-card");
+          if (card && card.querySelector(".ask-submit-multi")) {
+            submitMultiCard(card);
+          } else {
+            submitSingleOther(card);
+          }
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          dismissAskCard();
+        }
+      })
+    );
+    scopeEl.querySelectorAll(".open-art").forEach((b) =>
+      b.addEventListener("click", () =>
+        vscode.postMessage({
+          type: "openArtifact",
+          path: b.dataset.path,
+          title: b.dataset.title,
+          requestApproval: b.dataset.approval === "true",
+        })
+      )
+    );
+    scopeEl.querySelectorAll(".approve-art").forEach((b) =>
+      b.addEventListener("click", () =>
+        sendPrompt(`Approved plan '${b.dataset.title}'. Proceed with execution now.`)
+      )
+    );
+    scopeEl.querySelectorAll(".undo-turn").forEach((b) =>
+      b.addEventListener("click", () => vscode.postMessage({ type: "rollback", backupId: b.dataset.bid }))
+    );
+    scopeEl.querySelectorAll(".turn-user-imgs img").forEach((im) =>
+      im.addEventListener("click", () => openLightbox(im.src, "Attached Image"))
+    );
+    scopeEl.querySelectorAll(".turn-user-file-chip").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        if (btn.dataset.openFile) vscode.postMessage({ type: "openFile", path: btn.dataset.openFile });
+      })
+    );
+    scopeEl.querySelectorAll(".open-diff").forEach((b) =>
+      b.addEventListener("click", () => {
+        const msg = state.messages[Number(b.dataset.idx)];
+        if (msg && msg.backupIds) vscode.postMessage({ type: "openDiff", backupIds: msg.backupIds });
+      })
+    );
+  }
+
   function renderChat(opts) {
     const pane = $("pane-chat");
     const scrollToBottom = !!(opts && opts.scrollToBottom);
-    const prevScrollTop = pane ? pane.scrollTop : 0;
+    const prevScrollTop = pane
+      ? pane.clientHeight > 0
+        ? pane.scrollTop
+        : state.lastKnownScrollTop || 0
+      : 0;
     if (!state.messages.length && !state.currentAssistant) {
+      state.lastKnownScrollTop = 0;
       const theme = B.resolveTheme(state.themeId, state.customAccent, state.customBg, state.uiStyle);
       const mascotOn = state.mascotConfig.mascot_enabled !== false;
       const stagePx = resolveMascotPx(state.mascotConfig.mascot_scale) + 6;
@@ -2621,12 +2982,16 @@
 
     let userTurnCounter = 0;
     const htmlParts = new Array(all.length);
+    const slotKeys = new Array(all.length);
+    const olderCutoff = Math.max(0, all.length - 6);
     for (let idx = 0; idx < all.length; idx++) {
       const m = all[idx];
+      const isOlder = idx < olderCutoff && !m.streaming;
       if (m.role === "user") {
         const myUserTurnIdx = userTurnCounter++;
         const isEditing = state.editingUserIdx === idx && !state.busy;
-        const cacheKey = `u|${idx}|${myUserTurnIdx}|${isEditing ? 1 : 0}|${state.busy ? 1 : 0}|${(m.text || "").length}|${(m.files || []).length}|${(m.images || []).length}`;
+        const cacheKey = `u|${idx}|${myUserTurnIdx}|${isEditing ? 1 : 0}|${state.busy ? 1 : 0}|${isOlder ? 1 : 0}|${(m.text || "").length}|${(m.files || []).length}|${(m.images || []).length}`;
+        slotKeys[idx] = cacheKey;
         if (!isEditing && m._cachedKey === cacheKey && m._cachedHtml) {
           htmlParts[idx] = m._cachedHtml;
           continue;
@@ -2684,24 +3049,66 @@
         const editBtnHtml = !state.busy
           ? `<div class="turn-user-actions"><button type="button" class="icon-btn sm edit-user-btn" data-idx="${idx}" data-uturn="${myUserTurnIdx}" data-tip="Edit &amp; rewind from this message">${ICONS.edit}</button></div>`
           : "";
-        const uHtml = `<div class="turn-user" data-msg-idx="${idx}" data-uturn="${myUserTurnIdx}">${editBtnHtml}${imgsHtml}${filesHtml}${textHtml}</div>`;
+        const uCls = isOlder ? "turn-user older-turn" : "turn-user";
+        const uHtml = `<div class="${uCls}" data-msg-idx="${idx}" data-uturn="${myUserTurnIdx}">${editBtnHtml}${imgsHtml}${filesHtml}${textHtml}</div>`;
         m._cachedKey = cacheKey;
         m._cachedHtml = uHtml;
         htmlParts[idx] = uHtml;
         continue;
       }
 
+      // Defense-in-depth: normalize any fallback inline <ask_user> XML block into an interactive card
+      if (!m.streaming) {
+        const xmlAsk = parseInlineAskUserXml(m.text || "");
+        if (xmlAsk && !xmlAsk.incomplete && xmlAsk.question) {
+          if (!m.askUser) {
+            m.askUser = {
+              question: xmlAsk.question,
+              options: xmlAsk.options || [],
+              multi_select: !!xmlAsk.multiSelect,
+              resolved: idx < all.length - 1,
+              dismissed: false,
+              answerLabel: "",
+            };
+          }
+          m.text = xmlAsk.cleaned;
+        }
+        if (Array.isArray(m.segments)) {
+          for (const seg of m.segments) {
+            if (seg && seg.kind === "speech" && seg.text && seg.text.toLowerCase().includes("<ask_user")) {
+              const sAsk = parseInlineAskUserXml(seg.text);
+              if (sAsk && !sAsk.incomplete && sAsk.question) {
+                if (!m.askUser) {
+                  m.askUser = {
+                    question: sAsk.question,
+                    options: sAsk.options || [],
+                    multi_select: !!sAsk.multiSelect,
+                    resolved: idx < all.length - 1,
+                    dismissed: false,
+                    answerLabel: "",
+                  };
+                }
+                seg.text = sAsk.cleaned;
+              }
+            }
+          }
+        }
+      }
+
       if (!m.streaming) {
         const askSig = m.askUser ? `${m.askUser.resolved ? 1 : 0}:${m.askUser.dismissed ? 1 : 0}:${m.askUser.answerLabel || ""}` : "0";
-        const aCacheKey = `a|${idx}|${(m.text || "").length}|${(m.segments || []).length}|${(m.tools || []).length}|${askSig}|${m.errorNotice ? 1 : 0}|${(m.artifacts || []).length}|${(m.media || []).length}|${(m.widgets || []).length}`;
+        const aCacheKey = `a|${idx}|${isOlder ? 1 : 0}|${(m.text || "").length}|${(m.segments || []).length}|${(m.tools || []).length}|${askSig}|${m.errorNotice ? 1 : 0}|${(m.artifacts || []).length}|${(m.media || []).length}|${(m.widgets || []).length}`;
+        slotKeys[idx] = aCacheKey;
         if (m._cachedKey === aCacheKey && m._cachedHtml) {
           htmlParts[idx] = m._cachedHtml;
           continue;
         }
+      } else {
+        slotKeys[idx] = `live|${idx}`;
       }
 
       const askHtml = renderAskCardHtml(m, idx);
-      let bodyText = String(m.text || "");
+      let bodyText = stripInlineAskUserXmlForDisplay(String(m.text || ""), m.streaming);
       if (m.askUser && (bodyText.trim().startsWith("[ASK_USER]") || bodyText.trim() === String(m.askUser.question || "").trim())) {
         bodyText = "";
       }
@@ -2783,205 +3190,84 @@
         timelineHtml = `${actHtml}${bubbleHtml}`;
       }
 
-      const aHtml = `<div class="turn-assistant">
+      const aCls = isOlder ? "turn-assistant older-turn" : "turn-assistant";
+      const aHtml = `<div class="${aCls}">
           ${timelineHtml}
           ${mediaHtml}${widgetsHtml}${askHtml}${artHtml}${errHtml}${footerHtml}
         </div>`;
       const askSigEnd = m.askUser ? `${m.askUser.resolved ? 1 : 0}:${m.askUser.dismissed ? 1 : 0}:${m.askUser.answerLabel || ""}` : "0";
-      m._cachedKey = `a|${idx}|${(m.text || "").length}|${(m.segments || []).length}|${(m.tools || []).length}|${askSigEnd}|${m.errorNotice ? 1 : 0}|${(m.artifacts || []).length}|${(m.media || []).length}|${(m.widgets || []).length}`;
+      m._cachedKey = `a|${idx}|${isOlder ? 1 : 0}|${(m.text || "").length}|${(m.segments || []).length}|${(m.tools || []).length}|${askSigEnd}|${m.errorNotice ? 1 : 0}|${(m.artifacts || []).length}|${(m.media || []).length}|${(m.widgets || []).length}`;
       m._cachedHtml = aHtml;
       htmlParts[idx] = aHtml;
     }
 
-    pane.innerHTML = htmlParts.join("");
+    // Incremental DOM reconciliation in real Chromium: NEVER destroy unchanged earlier turns!
+    // Prevents Blink content-visibility intrinsic-height collapse & chat jumping back to scrollTop=0.
+    const canReconcile =
+      typeof document !== "undefined" &&
+      typeof document.createElement === "function" &&
+      pane &&
+      pane.children &&
+      typeof pane.appendChild === "function" &&
+      typeof pane.removeChild === "function";
 
-    bindMarkdownHandlers(pane);
-    bindMediaAndWidgetHandlers(pane);
-    bindActionRowHandlers(pane);
+    if (canReconcile) {
+      const hasNonSlotChild =
+        pane.children.length > 0 &&
+        (!pane.children[0].classList || !pane.children[0].classList.contains("chat-turn-slot"));
+      if (hasNonSlotChild) {
+        pane.innerHTML = "";
+      }
+      for (let idx = 0; idx < all.length; idx++) {
+        const key = slotKeys[idx];
+        const isLive = !!all[idx].streaming;
+        let slotEl = pane.children[idx];
+        if (slotEl && slotEl.dataset && slotEl.dataset.slotKey === key && !isLive) {
+          continue;
+        }
+        if (!slotEl) {
+          slotEl = document.createElement("div");
+          slotEl.className = "chat-turn-slot";
+          pane.appendChild(slotEl);
+        }
+        slotEl.dataset.slotKey = key;
+        slotEl.innerHTML = htmlParts[idx];
+        bindChatTurnHandlers(slotEl);
+      }
+      while (pane.children.length > all.length) {
+        pane.removeChild(pane.lastElementChild);
+      }
+    } else {
+      pane.innerHTML = htmlParts.join("");
+      bindChatTurnHandlers(pane);
+    }
+
     refreshCompanionSlotAttributes();
-    const liveGroup = $("liveActivityGroup");
-    if (liveGroup && state.currentAssistant) {
-      liveGroup.addEventListener("toggle", () => {
-        if (state.currentAssistant && !state.currentAssistant._autoToggling) {
-          state.currentAssistant.userToggledOpen = !!liveGroup.open;
-        }
-      });
-    }
-    pane.querySelectorAll(".edit-user-btn").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (state.busy) return;
-        state.editingUserIdx = Number(b.dataset.idx);
-        renderChat();
-        const ta = $("userEditTa");
-        if (ta && ta.focus) ta.focus();
-      })
-    );
-    pane.querySelectorAll(".user-edit-cancel").forEach((b) =>
-      b.addEventListener("click", () => {
-        state.editingUserIdx = -1;
-        renderChat();
-      })
-    );
-    const submitEditedUserTurn = (idx, uturn) => {
-      const ta = $("userEditTa");
-      const nextPrompt = ta ? ta.value.trim() : "";
-      if (!nextPrompt) return;
-      const revChk = pane.querySelector(".user-edit-revert-chk");
-      let revertBackupIds = [];
-      if (revChk && revChk.checked && revChk.dataset.backups) {
-        try { revertBackupIds = JSON.parse(revChk.dataset.backups); } catch {}
-      }
-      state.editingUserIdx = -1;
-      state.messages = state.messages.slice(0, idx);
-      renderChat();
-      vscode.postMessage({
-        type: "rewindSession",
-        sessionId: state.sessionId,
-        userTurnIndex: uturn,
-        revertBackupIds,
-        resendPrompt: nextPrompt,
-      });
-    };
-    pane.querySelectorAll(".user-edit-save").forEach((b) =>
-      b.addEventListener("click", () => submitEditedUserTurn(Number(b.dataset.idx), Number(b.dataset.uturn)))
-    );
-    const editTa = $("userEditTa");
-    if (editTa) {
-      editTa.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          state.editingUserIdx = -1;
-          renderChat();
-        } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-          e.preventDefault();
-          const saveBtn = pane.querySelector(".user-edit-save");
-          if (saveBtn) submitEditedUserTurn(Number(saveBtn.dataset.idx), Number(saveBtn.dataset.uturn));
-        }
-      });
-    }
-    pane.querySelectorAll(".copy-msg-btn").forEach((b) =>
-      b.addEventListener("click", () => {
-        const msg = state.messages[Number(b.dataset.idx)];
-        if (msg) {
-          const copyContent =
-            msg.text ||
-            (Array.isArray(msg.segments)
-              ? msg.segments.filter((s) => s && s.kind === "speech" && s.text).map((s) => s.text).join("\n\n")
-              : "");
-          vscode.postMessage({ type: "copyText", text: copyContent });
-          b.innerHTML = ICONS.check;
-          setTimeout(() => { b.innerHTML = ICONS.copy; }, 1100);
-        }
-      })
-    );
-    pane.querySelectorAll(".retry-msg-btn").forEach((b) =>
-      b.addEventListener("click", () => {
-        const idx = Number(b.dataset.idx);
-        for (let j = idx - 1; j >= 0; j--) {
-          if (state.messages[j] && state.messages[j].role === "user") {
-            sendPrompt(state.messages[j].promptText || state.messages[j].text);
-            break;
-          }
-        }
-      })
-    );
-    const submitSingleOther = (card) => {
-      if (!card) return;
-      const inp = card.querySelector(".ask-other-in");
-      const val = inp ? inp.value.trim() : "";
-      if (!val) return;
-      resolveAllAskCards(false, val.slice(0, 60));
-      sendPrompt(val);
-    };
-    const submitMultiCard = (card) => {
-      if (!card) return;
-      const checked = Array.from(card.querySelectorAll(".ask-chk:checked")).map((c) => c.value);
-      const inp = card.querySelector(".ask-other-in");
-      const other = inp ? inp.value.trim() : "";
-      if (other) checked.push(other);
-      if (!checked.length) return;
-      const joined = checked.join(", ");
-      resolveAllAskCards(false, joined.slice(0, 60));
-      sendPrompt("Selected options: " + joined);
-    };
-    const dismissAskCard = () => {
-      if (resolveAllAskCards(true, "")) {
-        renderChat();
-      }
-    };
-    pane.querySelectorAll(".ask-opt").forEach((b) =>
-      b.addEventListener("click", () => {
-        const chosen = String(b.dataset.opt || "").trim();
-        if (!chosen) return;
-        resolveAllAskCards(false, chosen.slice(0, 60));
-        sendPrompt(chosen);
-      })
-    );
-    pane.querySelectorAll(".ask-submit-other").forEach((b) =>
-      b.addEventListener("click", () => submitSingleOther(b.closest(".ask-card")))
-    );
-    pane.querySelectorAll(".ask-submit-multi").forEach((b) =>
-      b.addEventListener("click", () => submitMultiCard(b.closest(".ask-card")))
-    );
-    pane.querySelectorAll(".ask-skip-btn, .ask-dismiss-x").forEach((b) =>
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        dismissAskCard();
-      })
-    );
-    pane.querySelectorAll(".ask-other-in").forEach((inp) =>
-      inp.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-          e.preventDefault();
-          const card = inp.closest(".ask-card");
-          if (card && card.querySelector(".ask-submit-multi")) {
-            submitMultiCard(card);
-          } else {
-            submitSingleOther(card);
-          }
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          dismissAskCard();
-        }
-      })
-    );
-    pane.querySelectorAll(".open-art").forEach((b) =>
-      b.addEventListener("click", () =>
-        vscode.postMessage({
-          type: "openArtifact",
-          path: b.dataset.path,
-          title: b.dataset.title,
-          requestApproval: b.dataset.approval === "true",
-        })
-      )
-    );
-    pane.querySelectorAll(".approve-art").forEach((b) =>
-      b.addEventListener("click", () =>
-        sendPrompt(`Approved plan '${b.dataset.title}'. Proceed with execution now.`)
-      )
-    );
-    pane.querySelectorAll(".undo-turn").forEach((b) =>
-      b.addEventListener("click", () => vscode.postMessage({ type: "rollback", backupId: b.dataset.bid }))
-    );
-    pane.querySelectorAll(".turn-user-imgs img").forEach((im) =>
-      im.addEventListener("click", () => openLightbox(im.src, "Attached Image"))
-    );
-    pane.querySelectorAll(".turn-user-file-chip").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        if (btn.dataset.openFile) vscode.postMessage({ type: "openFile", path: btn.dataset.openFile });
-      })
-    );
-    pane.querySelectorAll(".open-diff").forEach((b) =>
-      b.addEventListener("click", () => {
-        const msg = state.messages[Number(b.dataset.idx)];
-        if (msg && msg.backupIds) vscode.postMessage({ type: "openDiff", backupIds: msg.backupIds });
-      })
-    );
     if (scrollToBottom) {
       pane.scrollTop = pane.scrollHeight;
+      if (pane.clientHeight > 0) state.lastKnownScrollTop = pane.scrollTop;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (pane.clientHeight > 0) {
+            pane.scrollTop = pane.scrollHeight;
+            state.lastKnownScrollTop = pane.scrollTop;
+            updateScrollBottomBtn();
+          }
+        });
+      }
     } else {
-      pane.scrollTop = prevScrollTop;
+      if (pane.scrollTop !== prevScrollTop) {
+        pane.scrollTop = prevScrollTop;
+      }
+      if (pane.clientHeight > 0 && prevScrollTop > 40 && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (pane.clientHeight > 0 && pane.scrollTop < 10 && prevScrollTop > 40) {
+            pane.scrollTop = prevScrollTop;
+          }
+          if (pane.clientHeight > 0) state.lastKnownScrollTop = pane.scrollTop;
+          updateScrollBottomBtn();
+        });
+      }
     }
     updateScrollBottomBtn();
   }
@@ -3148,23 +3434,56 @@
     state.backupIds = [];
     state.turnCheckpoints = [];
     state.lastPromptTokens = 0;
+    state.queuedPrompts = [];
+    state.lastKnownScrollTop = 0;
+    renderQueueBar();
     setTab("chat");
     renderPlan();
     renderChat();
     renderHud();
   }
 
-  function sendPrompt(rawText) {
-    const rawTrim = (rawText !== undefined ? rawText : $("promptInput").value).trim();
-    if (!rawTrim && !state.attachments.length) return;
+  function sendPrompt(rawArg) {
+    const isQueuedObj = rawArg && typeof rawArg === "object" && !Array.isArray(rawArg);
+    const rawTrim = isQueuedObj
+      ? String(rawArg.text || "").trim()
+      : (rawArg !== undefined ? String(rawArg) : $("promptInput").value).trim();
+    const pendingAtts = !isQueuedObj ? state.attachments : [];
+    if (!rawTrim && !pendingAtts.length && !(isQueuedObj && ((rawArg.images && rawArg.images.length) || (rawArg.files && rawArg.files.length)))) return;
     const defaultAttachPrompt =
       "Hãy kiểm tra và phân tích tệp đính kèm (trả lời cùng ngôn ngữ với người dùng / nội dung tệp).";
     const text = rawTrim || defaultAttachPrompt;
     if (state.busy) {
-      // Queue follow-up prompt while streaming
+      const qImages = isQueuedObj
+        ? rawArg.images || []
+        : state.attachments.filter((a) => a.isImage).map((a) => ({ media_type: a.mediaType, base64_data: a.base64 }));
+      const qFiles = isQueuedObj
+        ? rawArg.files || []
+        : state.attachments
+            .filter((a) => !a.isImage)
+            .map((a) => ({ name: a.name, relPath: a.relPath, ext: a.ext || "", sizeBytes: a.sizeBytes || 0, lineCount: a.lineCount || 0 }));
+      const qItem = {
+        id: "q_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
+        text,
+        images: qImages,
+        files: qFiles,
+        readFiles: qFiles.map((f) => f.relPath),
+        sending: false,
+      };
       $("promptInput").value = "";
-      state.queuedPrompts.push(text);
-      renderQueueBar();
+      if (!isQueuedObj) {
+        state.attachments = [];
+        renderAttachments();
+      }
+      if (state.promptDeliveryMode === "direct") {
+        qItem.sending = true;
+        state.queuedPrompts.push(qItem);
+        renderQueueBar();
+        steerItemNow(qItem);
+      } else {
+        state.queuedPrompts.push(qItem);
+        renderQueueBar();
+      }
       return;
     }
     $("promptInput").value = "";
@@ -3228,22 +3547,28 @@
         : text.slice(0, 56);
     }
 
-    const images = state.attachments.filter((a) => a.isImage).map((a) => ({
-      media_type: a.mediaType,
-      base64_data: a.base64,
-    }));
-    const attachedFiles = state.attachments
-      .filter((a) => !a.isImage)
-      .map((a) => ({
-        name: a.name,
-        relPath: a.relPath,
-        ext: a.ext || "",
-        sizeBytes: a.sizeBytes || 0,
-        lineCount: a.lineCount || 0,
-      }));
-    const readFiles = attachedFiles.map((a) => a.relPath);
-    state.attachments = [];
-    renderAttachments();
+    const images = isQueuedObj
+      ? rawArg.images || []
+      : state.attachments.filter((a) => a.isImage).map((a) => ({
+          media_type: a.mediaType,
+          base64_data: a.base64,
+        }));
+    const attachedFiles = isQueuedObj
+      ? rawArg.files || []
+      : state.attachments
+          .filter((a) => !a.isImage)
+          .map((a) => ({
+            name: a.name,
+            relPath: a.relPath,
+            ext: a.ext || "",
+            sizeBytes: a.sizeBytes || 0,
+            lineCount: a.lineCount || 0,
+          }));
+    const readFiles = isQueuedObj && Array.isArray(rawArg.readFiles) ? rawArg.readFiles : attachedFiles.map((a) => a.relPath);
+    if (!isQueuedObj) {
+      state.attachments = [];
+      renderAttachments();
+    }
 
     // U-15: Sending ANY message automatically resolves & dismisses any lingering one-time ask_user card!
     resolveAllAskCards(true, "");
@@ -3277,10 +3602,11 @@
       effort: state.effort,
     };
     state.busy = true;
+    state.stopping = false;
     setCompanionSemanticState("thinking_1", "Thinking", false);
     startLiveTick();
-    $("btnSend").style.display = "none";
-    $("btnStop").style.display = "inline-flex";
+    syncBusyButtons();
+    renderQueueBar();
     renderHud();
     renderChat({ scrollToBottom: true });
 
@@ -3456,7 +3782,16 @@
     });
   }
   $("btnSend").addEventListener("click", () => sendPrompt());
-  $("btnStop").addEventListener("click", () => vscode.postMessage({ type: "cancelJob", sessionId: state.sessionId }));
+  $("btnStop").addEventListener("click", () => {
+    const force = !!state.stopping;
+    state.stopping = true;
+    syncBusyButtons();
+    if (state.currentAssistant) {
+      state.currentAssistant.liveFocus = "Stopping...";
+      patchStreamingAssistant();
+    }
+    vscode.postMessage({ type: "cancelJob", sessionId: state.sessionId, force });
+  });
   $("btnCompact").addEventListener("click", () => vscode.postMessage({ type: "compactSession", sessionId: state.sessionId }));
   if ($("btnSettings")) $("btnSettings").addEventListener("click", () => openSettingsTab("general"));
   if ($("btnNewChat")) $("btnNewChat").addEventListener("click", () => startNewChat());
@@ -3487,7 +3822,26 @@
     });
   }
   if ($("pane-chat") && $("pane-chat").addEventListener) {
-    $("pane-chat").addEventListener("scroll", updateScrollBottomBtn);
+    const chatPane = $("pane-chat");
+    chatPane.addEventListener("scroll", () => {
+      if (chatPane.clientHeight > 0) {
+        state.lastKnownScrollTop = chatPane.scrollTop;
+      }
+      updateScrollBottomBtn();
+    });
+    if (typeof ResizeObserver === "function") {
+      try {
+        const ro = new ResizeObserver(() => {
+          const h = chatPane.clientHeight || 0;
+          if (state._lastPaneClientHeight === 0 && h > 0 && chatPane.scrollTop < 10 && state.lastKnownScrollTop > 40) {
+            chatPane.scrollTop = state.lastKnownScrollTop;
+          }
+          state._lastPaneClientHeight = h;
+          updateScrollBottomBtn();
+        });
+        ro.observe(chatPane);
+      } catch {}
+    }
   }
 
   if ($("btnHistory")) {
@@ -4030,6 +4384,11 @@
               state.caps.ui_style || "standard"
             );
           }
+          if (state.caps.prompt_delivery_mode) {
+            state.promptDeliveryMode = state.caps.prompt_delivery_mode === "direct" ? "direct" : "queue";
+            syncBusyButtons();
+            if (state.queuedPrompts.length) renderQueueBar();
+          }
           state.mascotConfig = {
             mascot_enabled: state.caps.mascot_enabled !== false,
             mascot_roaming: state.caps.mascot_roaming !== false,
@@ -4431,6 +4790,22 @@
         } else if (d.event === "agent_message") {
           state.currentAssistant.liveFocus = `Agent ${d.from || "agent"} -> ${d.to || "agent"}`;
           patchStreamingAssistant();
+        } else if (d.event === "steering_applied") {
+          const qid = d.queue_item_id || "";
+          if (qid) {
+            state.queuedPrompts = state.queuedPrompts.filter((it) => (typeof it === "object" ? it.id : "") !== qid);
+            renderQueueBar();
+          }
+          if (state.currentAssistant) {
+            closeActiveWorkGroup(state.currentAssistant);
+            commitLiveSpeechIfAny(state.currentAssistant, false);
+            ensureSegments(state.currentAssistant).push({
+              kind: "steer",
+              text: String(d.prompt || "").trim(),
+            });
+            state.currentAssistant.liveFocus = "Handling follow-up...";
+            renderChat({ scrollToBottom: true });
+          }
         } else if (d.event === "compacted") {
           // Update context ring silently without writing compaction notices into the chat channel
           state.lastPromptTokens = d.tokens_after;
@@ -4438,11 +4813,32 @@
         }
         break;
       }
+      case "steerAccepted": {
+        const qid = msg.queueItemId || "";
+        if (!msg.injected) {
+          // Run already finished right as user clicked Send Now — fall back seamlessly to normal send!
+          const idx = state.queuedPrompts.findIndex((it) => (typeof it === "object" ? it.id : "") === qid);
+          let fallbackItem = null;
+          if (idx >= 0) {
+            [fallbackItem] = state.queuedPrompts.splice(idx, 1);
+            if (typeof fallbackItem === "object") fallbackItem.sending = false;
+            renderQueueBar();
+          }
+          if (!state.busy) {
+            const payload = fallbackItem || (msg.prompt ? String(msg.prompt) : "");
+            if (payload) setTimeout(() => sendPrompt(payload), 40);
+          } else if (fallbackItem) {
+            state.queuedPrompts.unshift(fallbackItem);
+            renderQueueBar();
+          }
+        }
+        break;
+      }
       case "runDone": {
         state.busy = false;
+        state.stopping = false;
         stopLiveTick();
-        $("btnSend").style.display = "inline-flex";
-        $("btnStop").style.display = "none";
+        syncBusyButtons();
         const r = msg.result || {};
         const cur = state.currentAssistant || { role: "assistant", segments: [], tools: [], artifacts: [] };
         cur.streaming = false;
@@ -4515,7 +4911,7 @@
         renderChat();
         const hasOpenAsk = !!(cur.askUser && !cur.askUser.resolved);
         setCompanionSemanticState(hasOpenAsk ? "waiting" : "idle_stand", "", false);
-        if (state.queuedPrompts.length) {
+        if (state.queuedPrompts.length && !hasOpenAsk) {
           const nextQ = state.queuedPrompts.shift();
           renderQueueBar();
           if (nextQ) setTimeout(() => sendPrompt(nextQ), 80);
@@ -4524,9 +4920,12 @@
       }
       case "runError": {
         state.busy = false;
+        state.stopping = false;
         stopLiveTick();
-        $("btnSend").style.display = "inline-flex";
-        $("btnStop").style.display = "none";
+        syncBusyButtons();
+        // Reset any "sending" badge on remaining queued prompts if run stopped before consuming them
+        state.queuedPrompts.forEach((it) => { if (typeof it === "object") it.sending = false; });
+        renderQueueBar();
         const errText = String(msg.error || "Unknown error");
         setCompanionSemanticState(/cancel/i.test(errText) ? "idle_stand" : "error", errText, false);
         // U-13: Preserve already-streamed work_group & speech bubbles intact when Stop/Error occurs!
@@ -4783,6 +5182,9 @@
           state.orchPlannerEffort = boot.caps.orchestrator_effort;
         }
         if (boot.caps.worker_effort) state.orchExecutorEffort = boot.caps.worker_effort;
+        if (boot.caps.prompt_delivery_mode) {
+          state.promptDeliveryMode = boot.caps.prompt_delivery_mode === "direct" ? "direct" : "queue";
+        }
       }
       if (boot.mascotConfig && typeof boot.mascotConfig === "object") {
         state.mascotConfig = { ...state.mascotConfig, ...boot.mascotConfig };
