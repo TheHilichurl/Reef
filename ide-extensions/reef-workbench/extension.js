@@ -839,6 +839,11 @@ class ReefWorkbenchHost {
     this._lastReasoningBubbleAt = 0;
     this._reasoningBubbleCount = 0;
     this._reviewToggle = false;
+    this._lastReefyWorkState = "";
+    this._sameWorkStateStreak = 0;
+    this._lastReefyZoneMoveAt = 0;
+    this._workTurnCount = 0;
+    this._hadRecentError = false;
     this.companionState = {
       mounted: false,
       state: "idle_stand",
@@ -1272,6 +1277,35 @@ class ReefWorkbenchHost {
     return this.mascotConfig;
   }
 
+  _pickVariedWorkState(baseState, pool) {
+    const list = Array.isArray(pool) && pool.length ? pool : [baseState];
+    if (baseState === this._lastReefyWorkState) {
+      this._sameWorkStateStreak = (this._sameWorkStateStreak || 0) + 1;
+      // Rotate smoothly through sibling work animations so Reefy never loops the same pose endlessly!
+      const idx = this._sameWorkStateStreak % list.length;
+      const chosen = list[idx] || baseState;
+      this._lastReefyWorkState = chosen;
+      return chosen;
+    }
+    this._sameWorkStateStreak = 0;
+    this._lastReefyWorkState = baseState;
+    return baseState;
+  }
+
+  _throttleBusyZone(desiredZone, now, forceShift = false) {
+    const cur = this.companionState.zone || "chat";
+    if (forceShift || !cur || cur === "welcome" || desiredZone === cur) {
+      if (desiredZone !== cur) this._lastReefyZoneMoveAt = now;
+      return desiredZone;
+    }
+    // Keep Reefy stationed in her current work pane for >= 3.5s so work props & animations actually play instead of walking back & forth!
+    if (now - (this._lastReefyZoneMoveAt || 0) < 3500) {
+      return cur;
+    }
+    this._lastReefyZoneMoveAt = now;
+    return desiredZone;
+  }
+
   _relayHarnessEventToReefy(ev) {
     if (!ev || typeof ev !== "object") return;
     if (this._reefyCelebrateTimer) {
@@ -1344,8 +1378,16 @@ class ReefWorkbenchHost {
     if (kind === "turn_started") {
       this._reefyBusy = true;
       this._reasoningSnippetBuf = "";
+      this._workTurnCount = Number(ev.turn || 1);
       if (!llmHoldActive) {
-        const st = ev.turn > 2 ? "thinking_2" : "thinking_1";
+        let st = "thinking_1";
+        if (this._workTurnCount > 1 && this._workTurnCount % 8 === 0) {
+          st = "idle_stretch";
+        } else if (this._workTurnCount >= 4 && this._workTurnCount % 3 === 0) {
+          st = "analyzing";
+        } else if (this._workTurnCount >= 2) {
+          st = this._workTurnCount % 2 === 0 ? "thinking_2" : "thinking_1";
+        }
         this.updateCompanionState({ state: st });
         this._pushReefyUpdate({ state: st });
       }
@@ -1356,45 +1398,54 @@ class ReefWorkbenchHost {
       if (!tn) return;
       const isVi = this._resolveReefyLang() === "vi";
       let nextState = "thinking_1";
-      let nextZone = "chat";
+      let desiredZone = "chat";
       let startBubble = isVi ? `Đang chạy ${tn}...` : `Running ${tn}...`;
       if (["read_file", "file_read"].includes(tn)) {
-        nextState = "search_1";
-        nextZone = "editor";
-        startBubble = isVi ? "Đang mở tệp để đọc..." : "Opening file to read...";
+        nextState = this._pickVariedWorkState("analyzing", ["analyzing", "idle_read", "review_1", "search_1"]);
+        desiredZone = "editor";
+        startBubble = isVi ? "Đang mở tệp phân tích..." : "Opening file to analyze...";
       } else if (["list_dir", "grep_search", "find_files", "code_search", "symbol_search"].includes(tn)) {
-        nextState = "search_1";
-        nextZone = "explorer";
-        startBubble = isVi ? "Đang tìm tệp trong Explorer..." : "Searching in Explorer...";
+        nextState = this._pickVariedWorkState("search_1", ["search_1", "search_2", "analyzing"]);
+        desiredZone = "explorer";
+        startBubble = isVi ? "Đang tìm trong mã nguồn..." : "Searching workspace...";
       } else if (["file_write", "apply_patch", "file_edit", "replace_lines"].includes(tn)) {
-        nextState = "coding_1";
-        nextZone = "editor";
-        startBubble = isVi ? "Đang mở trình sửa để viết code..." : "Editing code in Editor...";
+        nextState = this._pickVariedWorkState("coding_1", ["coding_1", "coding_2", "review_2"]);
+        desiredZone = "editor";
+        startBubble = isVi ? "Đang viết & chỉnh sửa code..." : "Writing & patching code...";
       } else if (["read_screen", "ui_tree", "desktop_windows", "window_control", "gui_action"].includes(tn)) {
-        nextState = "review_1";
-        nextZone = "editor";
+        nextState = this._pickVariedWorkState("review_1", ["review_1", "review_2", "search_2"]);
+        desiredZone = "editor";
         startBubble = isVi ? `Đang kiểm tra ${tn}...` : `Inspecting ${tn}...`;
       } else if (tn === "web_search" || tn === "web_fetch" || tn === "mcp_search_tools" || tn.startsWith("browser_")) {
-        nextState = "search_2";
-        nextZone = "explorer";
+        nextState = this._pickVariedWorkState("search_2", ["search_2", "analyzing", "search_1"]);
+        desiredZone = "explorer";
         startBubble = isVi ? `Đang quét qua ${tn}...` : `Scanning via ${tn}...`;
       } else if (["git_diff", "git_status", "get_diagnostics"].includes(tn) || tn.startsWith("lsp_")) {
-        nextState = "review_1";
-        nextZone = "editor";
+        nextState = this._pickVariedWorkState("review_1", ["review_1", "review_2", "debugging"]);
+        desiredZone = "editor";
         startBubble = isVi ? "Đang rà soát thay đổi..." : "Reviewing changes...";
-      } else if (["run_cmd", "run_command", "run_script", "bg_start", "mcp_call", "mcp_call_batch", "spawn_worker", "run_workflow"].includes(tn) || tn.startsWith("debug_")) {
-        nextState = "building";
-        nextZone = "panel";
-        startBubble = isVi ? `Đang chạy ${tn}...` : `Running ${tn}...`;
+      } else if (tn.startsWith("debug_")) {
+        nextState = this._pickVariedWorkState("debugging", ["debugging", "analyzing", "thinking_2"]);
+        desiredZone = "panel";
+        startBubble = isVi ? `Đang gỡ lỗi (${tn})...` : `Debugging (${tn})...`;
+      } else if (tn === "run_script") {
+        nextState = this._pickVariedWorkState("scripting", ["scripting", "analyzing", "debugging", "coding_2", "testing"]);
+        desiredZone = "panel";
+        startBubble = isVi ? "Đang chạy script kiểm tra..." : "Running script...";
+      } else if (["run_cmd", "run_command", "bg_start", "mcp_call", "mcp_call_batch", "spawn_worker", "run_workflow"].includes(tn)) {
+        nextState = this._pickVariedWorkState("scripting", ["scripting", "building", "testing", "debugging", "idle_music"]);
+        desiredZone = "panel";
+        startBubble = isVi ? `Đang thực thi ${tn}...` : `Running ${tn}...`;
       } else if (["process_list", "process_inspect", "system_info", "port_list", "net_connections", "query_data"].includes(tn)) {
-        nextState = "search_2";
-        nextZone = "panel";
+        nextState = this._pickVariedWorkState("analyzing", ["analyzing", "search_2", "debugging"]);
+        desiredZone = "panel";
         startBubble = isVi ? `Đang kiểm tra ${tn}...` : `Inspecting ${tn}...`;
       } else if (tn === "ask_user") {
         nextState = "waiting";
-        nextZone = "chat";
+        desiredZone = "chat";
         startBubble = isVi ? "Reefy muốn hỏi nhanh một chút..." : "Quick question for you...";
       }
+      const nextZone = this._throttleBusyZone(desiredZone, now, tn === "ask_user");
       const skipDwell = now - (this._lastWorkBubbleAt || 0) < 900;
       this.updateCompanionState({ state: nextState, zone: nextZone, focus: startBubble });
       if (!skipDwell) this._lastWorkBubbleAt = now;
@@ -1523,6 +1574,7 @@ class ReefWorkbenchHost {
         /\b(match|matches|found|hit|hits|line\s+\d+|L\d+|symbol|caller)\b/i.test(outText);
 
       if (ev.ok === false) {
+        this._hadRecentError = true;
         const isPatchErr = ["apply_patch", "file_edit", "replace_lines"].includes(t);
         const errMsg = isPatchErr
           ? isVi
@@ -1563,10 +1615,11 @@ class ReefWorkbenchHost {
           this._focusFileRangeForReefy(targetMeta.path, targetMeta.lineStart, targetMeta.lineEnd, "edit").catch(() => {});
         }
         if (t === "file_write") {
-          nextState = "expr_proud";
+          nextState = this._pickVariedWorkState("expr_proud", ["expr_proud", "coding_2", "expr_smug"]);
           bubbleText = isVi ? `Đã viết ${fn}` : `Wrote ${fn}`;
         } else {
-          nextState = Number(ev.duration_ms || 0) > 0 && Number(ev.duration_ms) < 350 ? "coding_2" : "coding_1";
+          const baseCodeSt = Number(ev.duration_ms || 0) > 0 && Number(ev.duration_ms) < 350 ? "coding_2" : "coding_1";
+          nextState = this._pickVariedWorkState(baseCodeSt, ["coding_1", "coding_2", "review_2", "expr_smug"]);
           bubbleText = isVi ? `Đang sửa ${fn}` : `Edited ${fn}`;
         }
       } else if (["read_file", "file_read"].includes(t)) {
@@ -1585,19 +1638,19 @@ class ReefWorkbenchHost {
         }
         if (hasBugOrErrSignal) {
           isHighPriorityFinding = true;
-          nextState = "expr_shocked";
+          nextState = "debugging";
           bubbleText = isVi ? `Phát hiện lỗi trong ${targetName}${lineTag}!` : `Spotted issue in ${targetName}${lineTag}!`;
         } else if (this._coalescedBatchCount >= 2 && this._coalescedBatchNames.length >= 2) {
-          nextState = "search_1";
+          nextState = this._pickVariedWorkState("analyzing", ["analyzing", "review_1", "idle_read"]);
           const previewNames = this._coalescedBatchNames.slice(0, 2).join(", ");
           bubbleText = isVi
             ? `Đang đọc ${this._coalescedBatchCount} tệp (${previewNames}...)`
             : `Reading ${this._coalescedBatchCount} files (${previewNames}...)`;
-        } else if (/\.(md|txt|pdf|docx|rtf)\b/i.test(`${combined} ${targetName}`)) {
-          nextState = "idle_read";
+        } else if (/\.(md|txt|pdf|docx|rtf|toml|json|yaml)\b/i.test(`${combined} ${targetName}`)) {
+          nextState = this._pickVariedWorkState("idle_read", ["idle_read", "analyzing", "thinking_2"]);
           bubbleText = isVi ? `Đang đọc ${targetName}${lineTag}` : `Reading ${targetName}${lineTag}`;
         } else {
-          nextState = "search_1";
+          nextState = this._pickVariedWorkState("analyzing", ["analyzing", "idle_read", "review_1", "search_1"]);
           bubbleText = isVi ? `Phân tích ${targetName}${lineTag}` : `Analyzed ${targetName}${lineTag}`;
         }
       } else if (["list_dir", "grep_search", "find_files", "code_search", "symbol_search"].includes(t)) {
@@ -1676,29 +1729,42 @@ class ReefWorkbenchHost {
       ) {
         nextZone = "panel";
         if (hasBugOrErrSignal) {
+          this._hadRecentError = true;
           isHighPriorityFinding = true;
-          nextState = "error";
-          bubbleText = isVi ? `Báo lỗi khi chạy: ${lbl}` : `Error running: ${lbl}`;
+          nextState = this._pickVariedWorkState("debugging", ["debugging", "expr_shocked", "error"]);
+          bubbleText = isVi ? `Phát hiện lỗi khi chạy: ${lbl}` : `Spotted error in: ${lbl}`;
         } else if (hasCleanPassSignal) {
           isHighPriorityFinding = true;
-          nextState = "expr_proud";
+          nextState = this._hadRecentError ? "interact_highfive" : this._pickVariedWorkState("testing", ["testing", "expr_proud", "expr_proud_smug"]);
+          this._hadRecentError = false;
           bubbleText = isVi ? `Pass xanh! (${lbl})` : `Checks passed! (${lbl})`;
+        } else if (/\b(test|pytest|jest|vitest|cargo\s+test|npm\s+test|qa_)\b/i.test(combined)) {
+          nextState = this._pickVariedWorkState("testing", ["testing", "analyzing", "review_1"]);
+          bubbleText = isVi ? `Chạy kiểm thử: ${lbl}` : `Running tests: ${lbl}`;
+        } else if (t.startsWith("debug_") || /\b(debug|gdb|lldb|frida|objdump|strings|disasm|trace|inspect|dump)\b/i.test(combined)) {
+          nextState = this._pickVariedWorkState("debugging", ["debugging", "analyzing", "search_2", "thinking_2"]);
+          bubbleText = isVi ? `Soi & gỡ lỗi: ${lbl}` : `Debugging: ${lbl}`;
+        } else if (t === "run_script" || /\b(python|node|powershell|pwsh|script)\b/i.test(combined)) {
+          nextState = this._pickVariedWorkState("scripting", ["scripting", "analyzing", "debugging", "coding_2", "thinking_2", "idle_music"]);
+          bubbleText = isVi ? `Đang chạy script: ${lbl}` : `Running script: ${lbl}`;
+        } else if (["process_list", "process_inspect", "system_info", "port_list", "net_connections", "query_data", "list_skills", "read_skill"].includes(t)) {
+          nextState = this._pickVariedWorkState("analyzing", ["analyzing", "search_2", "idle_read"]);
+          bubbleText = isVi ? `Phân tích: ${lbl}` : `Inspecting: ${lbl}`;
         } else {
-          nextState = ["process_list", "process_inspect", "system_info", "port_list", "net_connections", "query_data", "list_skills", "read_skill"].includes(t)
-            ? "search_2"
-            : "building";
+          nextState = this._pickVariedWorkState("building", ["building", "scripting", "testing", "coding_2"]);
           bubbleText = isVi ? `Đang chạy: ${lbl}` : `Running: ${lbl}`;
         }
       } else {
         bubbleText = isVi ? `Thực thi: ${lbl}` : `Ran: ${lbl}`;
       }
 
+      const throttledZone = this._throttleBusyZone(nextZone, now, isHighPriorityFinding || nextState === "deploying");
       const withinMinDwell = !isHighPriorityFinding && now - (this._lastWorkBubbleAt || 0) < 950 && this._coalescedBatchCount < 2;
       if (!withinMinDwell) this._lastWorkBubbleAt = now;
-      this.updateCompanionState({ state: nextState, zone: nextZone, focus: bubbleText });
+      this.updateCompanionState({ state: nextState, zone: throttledZone, focus: bubbleText });
       this._pushReefyUpdate({
         state: nextState,
-        zone: nextZone,
+        zone: throttledZone,
         targetFile: targetMeta.basename || undefined,
         targetLine: targetMeta.lineStart || undefined,
         ...(llmHoldActive || withinMinDwell ? {} : { bubble: bubbleText, bubbleMs: 3600 }),
@@ -3750,7 +3816,12 @@ Write-Output ("OK:" + $w + "x" + $ht)
             type: "mcpHubList",
             presets: hubRes.presets || [],
             configured: hubRes.configured || {},
+            sources: hubRes.sources || {},
+            connected: hubRes.connected || {},
             cachedToolCounts: hubRes.cached_tool_counts || {},
+            cachedTools: hubRes.cached_tools || {},
+            configPath: hubRes.config_path || "",
+            rawJson: hubRes.raw_json || "",
             skills: skRes.skills || [],
             workspaceSkillsDir: skRes.workspace_skills_dir || "",
             globalSkillsDir: skRes.global_skills_dir || skRes.skills_dir || "",
@@ -3896,8 +3967,26 @@ Write-Output ("OK:" + $w + "x" + $ht)
             type: "mcpHubList",
             presets: hubRes.presets || [],
             configured: hubRes.configured || {},
+            sources: hubRes.sources || {},
+            connected: hubRes.connected || {},
             cachedToolCounts: hubRes.cached_tool_counts || {},
+            cachedTools: hubRes.cached_tools || {},
+            configPath: hubRes.config_path || "",
+            rawJson: hubRes.raw_json || "",
           });
+          if (msg.enable) {
+            callMcpPipe("mcp_hub_health", { workspace: ws, server: msg.presetId }, null, 30000)
+              .then((hRes) => {
+                this.safePost(webview, {
+                  type: "mcpHealthResult",
+                  results: hRes.results || [],
+                  connected: hRes.connected || {},
+                  cachedToolCounts: hRes.cached_tool_counts || {},
+                  cachedTools: hRes.cached_tools || {},
+                });
+              })
+              .catch(() => {});
+          }
           break;
         }
         case "testMcpServer": {
@@ -3910,27 +3999,53 @@ Write-Output ("OK:" + $w + "x" + $ht)
           this.safePost(webview, {
             type: "mcpHealthResult",
             results: hRes.results || [],
+            connected: hRes.connected || {},
             cachedToolCounts: hRes.cached_tool_counts || {},
+            cachedTools: hRes.cached_tools || {},
           });
           break;
         }
         case "addCustomMcp": {
-          await callMcpPipe("mcp_hub_upsert", {
-            id: msg.id,
-            command: msg.command || undefined,
-            args: msg.args || [],
-            url: msg.url || undefined,
-            headers: msg.headers || undefined,
-            env: msg.env && Object.keys(msg.env).length ? msg.env : undefined,
-          });
-          const hubRes = await callMcpPipe("mcp_hub_list", { workspace: ws });
-          this.safePost(webview, {
-            type: "mcpHubList",
-            presets: hubRes.presets || [],
-            configured: hubRes.configured || {},
-            cachedToolCounts: hubRes.cached_tool_counts || {},
-          });
-          vscode.window.showInformationMessage(`Added MCP server '${msg.id}'.`);
+          try {
+            await callMcpPipe("mcp_hub_upsert", {
+              id: msg.id,
+              command: msg.command || undefined,
+              args: msg.args || [],
+              url: msg.url || undefined,
+              headers: msg.headers || undefined,
+              env: msg.env && Object.keys(msg.env).length ? msg.env : undefined,
+              cwd: msg.cwd || undefined,
+              disabled: !!msg.disabled,
+            });
+            const hubRes = await callMcpPipe("mcp_hub_list", { workspace: ws });
+            this.safePost(webview, {
+              type: "mcpHubList",
+              presets: hubRes.presets || [],
+              configured: hubRes.configured || {},
+              sources: hubRes.sources || {},
+              connected: hubRes.connected || {},
+              cachedToolCounts: hubRes.cached_tool_counts || {},
+              cachedTools: hubRes.cached_tools || {},
+              configPath: hubRes.config_path || "",
+              rawJson: hubRes.raw_json || "",
+            });
+            this.safePost(webview, { type: "mcpConfigSaved", ok: true, id: msg.id });
+            if (!msg.disabled && msg.autoTest !== false) {
+              callMcpPipe("mcp_hub_health", { workspace: ws, server: msg.id }, null, 30000)
+                .then((hRes) => {
+                  this.safePost(webview, {
+                    type: "mcpHealthResult",
+                    results: hRes.results || [],
+                    connected: hRes.connected || {},
+                    cachedToolCounts: hRes.cached_tool_counts || {},
+                    cachedTools: hRes.cached_tools || {},
+                  });
+                })
+                .catch(() => {});
+            }
+          } catch (e) {
+            this.safePost(webview, { type: "mcpConfigSaved", ok: false, error: String(e.message || e) });
+          }
           break;
         }
         case "removeCustomMcp": {
@@ -3940,14 +4055,19 @@ Write-Output ("OK:" + $w + "x" + $ht)
             type: "mcpHubList",
             presets: hubRes.presets || [],
             configured: hubRes.configured || {},
+            sources: hubRes.sources || {},
+            connected: hubRes.connected || {},
             cachedToolCounts: hubRes.cached_tool_counts || {},
+            cachedTools: hubRes.cached_tools || {},
+            configPath: hubRes.config_path || "",
+            rawJson: hubRes.raw_json || "",
           });
           break;
         }
         case "importMcpJson": {
           let importArgs = {};
           if (msg.rawJson && String(msg.rawJson).trim()) {
-            importArgs = { raw_json: String(msg.rawJson).trim() };
+            importArgs = { raw_json: String(msg.rawJson).trim(), replace: !!msg.replace };
           } else if (msg.path && String(msg.path).trim()) {
             importArgs = { path: String(msg.path).trim() };
           } else {
@@ -3959,16 +4079,47 @@ Write-Output ("OK:" + $w + "x" + $ht)
             if (!picked || !picked.length) break;
             importArgs = { path: picked[0].fsPath };
           }
-          const imp = await callMcpPipe("mcp_hub_import_json", importArgs);
-          const hubRes = await callMcpPipe("mcp_hub_list", { workspace: ws });
-          this.safePost(webview, {
-            type: "mcpHubList",
-            presets: hubRes.presets || [],
-            configured: hubRes.configured || {},
-            cachedToolCounts: hubRes.cached_tool_counts || {},
-          });
-          const list = (imp.imported || []).join(", ") || "none found";
-          vscode.window.showInformationMessage(`Imported MCP servers: ${list}`);
+          try {
+            const imp = await callMcpPipe("mcp_hub_import_json", importArgs);
+            const hubRes = await callMcpPipe("mcp_hub_list", { workspace: ws });
+            this.safePost(webview, {
+              type: "mcpHubList",
+              presets: hubRes.presets || [],
+              configured: hubRes.configured || {},
+              sources: hubRes.sources || {},
+              connected: hubRes.connected || {},
+              cachedToolCounts: hubRes.cached_tool_counts || {},
+              cachedTools: hubRes.cached_tools || {},
+              configPath: hubRes.config_path || "",
+              rawJson: hubRes.raw_json || "",
+            });
+            const list = (imp.imported || []).join(", ") || "0 servers";
+            this.safePost(webview, {
+              type: "mcpConfigSaved",
+              ok: true,
+              imported: imp.imported || [],
+              message: `Saved MCP config (${list})`,
+            });
+            if ((imp.imported || []).length > 0) {
+              callMcpPipe("mcp_hub_health", { workspace: ws }, null, 30000)
+                .then((hRes) => {
+                  this.safePost(webview, {
+                    type: "mcpHealthResult",
+                    results: hRes.results || [],
+                    connected: hRes.connected || {},
+                    cachedToolCounts: hRes.cached_tool_counts || {},
+                    cachedTools: hRes.cached_tools || {},
+                  });
+                })
+                .catch(() => {});
+            }
+          } catch (e) {
+            this.safePost(webview, {
+              type: "mcpConfigSaved",
+              ok: false,
+              error: String(e.message || e),
+            });
+          }
           break;
         }
         case "pickAttachment": {

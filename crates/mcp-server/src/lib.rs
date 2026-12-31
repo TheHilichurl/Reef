@@ -968,6 +968,8 @@ pub async fn dispatch_tool_with_cancel(
                 "image_model": runtime.system.image_model,
                 "max_subagent_turns": runtime.system.max_subagent_turns,
                 "max_schedule_turns": runtime.system.max_schedule_turns,
+                "unlimited_tool_turns": runtime.system.unlimited_tool_turns,
+                "max_worker_tool_turns": runtime.system.max_worker_tool_turns,
                 "ui_theme": runtime.system.ui_theme,
                 "ui_accent": runtime.system.ui_accent,
                 "ui_bg": runtime.system.ui_bg,
@@ -1365,6 +1367,13 @@ pub async fn dispatch_tool_with_cancel(
             }
             if let Some(v) = args.get("max_schedule_turns").and_then(Value::as_u64) {
                 runtime.system.max_schedule_turns = (v as u32).clamp(4, 128);
+            }
+            if let Some(v) = args.get("unlimited_tool_turns").and_then(Value::as_bool) {
+                runtime.system.unlimited_tool_turns = v;
+            }
+            if let Some(v) = args.get("max_worker_tool_turns").and_then(Value::as_u64) {
+                runtime.system.max_worker_tool_turns = v as u32;
+                runtime.system.unlimited_tool_turns = v == 0;
             }
             if let Some(v) = args.get("ui_theme").and_then(Value::as_str) {
                 let clean = v.trim().to_ascii_lowercase();
@@ -2423,8 +2432,19 @@ pub async fn dispatch_tool_with_cancel(
             Ok(json!({ "artifacts": items }))
         }
         "mcp_hub_list" => {
-            let configured = mcp_client::read_global_mcp_config_map();
+            let all_with_src = mcp_client::load_all_mcp_servers_with_source(&ws);
+            let mut configured = BTreeMap::new();
+            let mut sources = BTreeMap::new();
+            for (k, (cfg, src)) in all_with_src {
+                configured.insert(k.clone(), cfg);
+                sources.insert(k, src);
+            }
+            let connected = mcp_client::global_mcp_hub()
+                .connected_servers_snapshot(&ws)
+                .await;
             let cached_counts = mcp_client::cached_tool_counts_map(&ws);
+            let cached_tools = mcp_client::cached_tools_map(&ws);
+            let (cfg_path, raw_json) = mcp_client::read_global_mcp_config_raw();
             let presets: Vec<Value> = mcp_client::recommended_mcp_presets()
                 .into_iter()
                 .map(|p| {
@@ -2445,7 +2465,12 @@ pub async fn dispatch_tool_with_cancel(
             Ok(json!({
                 "presets": presets,
                 "configured": configured,
+                "sources": sources,
+                "connected": connected,
                 "cached_tool_counts": cached_counts,
+                "cached_tools": cached_tools,
+                "config_path": cfg_path,
+                "raw_json": raw_json,
             }))
         }
         "mcp_hub_toggle" => {
@@ -2498,6 +2523,7 @@ pub async fn dispatch_tool_with_cancel(
             }
             let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
             let timeout_sec = args.get("timeout_sec").and_then(Value::as_u64);
+            let disabled = args.get("disabled").and_then(Value::as_bool).unwrap_or(false);
             let path = mcp_client::upsert_global_mcp_server(
                 id,
                 mcp_client::McpServerConfig {
@@ -2508,15 +2534,17 @@ pub async fn dispatch_tool_with_cancel(
                     env: env_map,
                     cwd,
                     timeout_sec,
-                    disabled: false,
+                    disabled,
                 },
             )
             .map_err(|e| (-32000, e))?;
+            mcp_client::global_mcp_hub().invalidate_session(&ws, id).await;
             Ok(json!({ "ok": true, "id": id, "config_path": path }))
         }
         "mcp_hub_remove" => {
             let id = args.get("id").and_then(Value::as_str).ok_or((-32602, "missing id".into()))?;
             let removed = mcp_client::remove_global_mcp_server(id).map_err(|e| (-32000, e))?;
+            mcp_client::global_mcp_hub().invalidate_session(&ws, id).await;
             Ok(json!({ "ok": true, "id": id, "removed": removed }))
         }
         "mcp_hub_import_json" => {
@@ -2527,9 +2555,15 @@ pub async fn dispatch_tool_with_cancel(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
             let raw_opt = args.get("raw_json").and_then(Value::as_str);
-            let (imported, path) =
+            let replace_mode = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+            let (imported, path) = if replace_mode {
+                let raw = raw_opt.ok_or((-32602, "missing raw_json for replace mode".into()))?;
+                mcp_client::save_global_mcp_config_json(raw).map_err(|e| (-32000, e))?
+            } else {
                 mcp_client::import_mcp_servers_from_json(path_opt.as_deref(), raw_opt)
-                    .map_err(|e| (-32000, e))?;
+                    .map_err(|e| (-32000, e))?
+            };
+            let _ = mcp_client::global_mcp_hub().shutdown_all().await;
             Ok(json!({ "ok": true, "imported": imported, "config_path": path }))
         }
         "mcp_hub_health" => {
@@ -2541,11 +2575,17 @@ pub async fn dispatch_tool_with_cancel(
             let results = mcp_client::global_mcp_hub()
                 .health_report_structured(&ws, server_opt)
                 .await;
+            let connected = mcp_client::global_mcp_hub()
+                .connected_servers_snapshot(&ws)
+                .await;
             let cached_counts = mcp_client::cached_tool_counts_map(&ws);
+            let cached_tools = mcp_client::cached_tools_map(&ws);
             Ok(json!({
                 "ok": true,
                 "results": results,
+                "connected": connected,
                 "cached_tool_counts": cached_counts,
+                "cached_tools": cached_tools,
             }))
         }
         "skills_list" => {
@@ -5760,5 +5800,39 @@ mod tests {
         assert!(req.job_id_override.is_none());
         req.job_id_override = Some("job_deterministic_win2".to_string());
         assert_eq!(req.job_id_override.as_deref(), Some("job_deterministic_win2"));
+    }
+
+    #[tokio::test]
+    async fn v156_unlimited_tool_turns_default_and_mcp_hub_inline_json_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        // Even if a legacy system.toml omitted `unlimited_tool_turns` and had `max_worker_tool_turns = 64`,
+        // deserialization defaults `unlimited_tool_turns` to `true` so upgrades get unlimited turns!
+        let legacy_sys: harness_core::config::SystemConfig =
+            serde_json::from_value(json!({ "max_worker_tool_turns": 64 })).unwrap();
+        assert!(legacy_sys.unlimited_tool_turns);
+        assert_eq!(harness_core::config::SystemConfig::default().max_worker_tool_turns, 0);
+
+        // `mcp_hub_list` must expose configured, sources, connected, cached_tools, config_path, and raw_json
+        let cfg = ConfigManager::in_memory(RuntimeConfig::default());
+        let engine = Arc::new(AgentEngine::new(
+            Arc::clone(&cfg),
+            Arc::new(FileLockManager::in_memory()),
+            Arc::new(JobPackager::new(ws).unwrap()),
+            Arc::new(KeyPool::from_endpoints(Vec::new())),
+        ));
+        let ctx = McpServerContext::new(cfg, ws.to_path_buf(), engine);
+        let hub = dispatch_tool(&ctx, "mcp_hub_list", json!({}), None, None)
+            .await
+            .unwrap();
+        assert!(hub.get("connected").and_then(Value::as_object).is_some());
+        assert!(hub.get("sources").and_then(Value::as_object).is_some());
+        assert!(hub.get("cached_tools").and_then(Value::as_object).is_some());
+        assert!(hub.get("raw_json").and_then(Value::as_str).is_some());
+        let caps = dispatch_tool(&ctx, "list_capabilities", json!({}), None, None)
+            .await
+            .unwrap();
+        assert_eq!(caps["unlimited_tool_turns"], true);
+        assert_eq!(caps["max_worker_tool_turns"], 0);
     }
 }

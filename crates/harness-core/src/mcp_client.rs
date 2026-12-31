@@ -217,6 +217,108 @@ pub fn cached_tool_counts_map(workspace_root: &Path) -> BTreeMap<String, usize> 
     out
 }
 
+pub fn cached_tools_map(workspace_root: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for name in load_configured_servers(workspace_root).keys() {
+        if let Some(c) = read_disk_mcp_cache(workspace_root, name) {
+            out.insert(
+                name.clone(),
+                c.tools.into_iter().map(|t| t.name).collect(),
+            );
+        }
+    }
+    out
+}
+
+/// Returns every MCP server defined across global `config/mcp_servers.json`,
+/// user home `%USERPROFILE%/.reef/mcp_servers.json`, and workspace `.mcp.json`/`.reefmcp.json`,
+/// including disabled entries from global config, annotated with its origin source.
+pub fn load_all_mcp_servers_with_source(
+    workspace_root: &Path,
+) -> BTreeMap<String, (McpServerConfig, &'static str)> {
+    let mut merged: BTreeMap<String, (McpServerConfig, &'static str)> = BTreeMap::new();
+    let global_path = default_global_mcp_config_path();
+    let mut candidates: Vec<(PathBuf, &'static str)> = vec![(global_path, "global")];
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        candidates.push((
+            PathBuf::from(profile).join(".reef").join("mcp_servers.json"),
+            "home",
+        ));
+    }
+    candidates.push((workspace_root.join(".mcp.json"), "workspace"));
+    candidates.push((workspace_root.join(".reefmcp.json"), "workspace"));
+
+    for (p, src) in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<McpConfigFile>(&raw) {
+            for (name, cfg) in parsed.mcp_servers {
+                let clean = name.trim().to_string();
+                if clean.is_empty() || !cfg.is_valid_transport() {
+                    continue;
+                }
+                merged.insert(clean, (cfg, src));
+            }
+        }
+    }
+    merged
+}
+
+/// Reads the raw JSON of global `config/mcp_servers.json` (auto-creating a clean template if missing).
+pub fn read_global_mcp_config_raw() -> (PathBuf, String) {
+    let path = ensure_default_mcp_config_file();
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}\n".to_string());
+    (path, raw)
+}
+
+/// Validates and replaces global `config/mcp_servers.json` directly from a user-edited JSON string.
+/// Accepts either `{ "mcpServers": { ... } }` or bare `{ "<id>": { ... } }`.
+pub fn save_global_mcp_config_json(raw_json: &str) -> Result<(Vec<String>, PathBuf), String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Err("MCP JSON config cannot be empty".into());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+    let Some(root_obj) = val.as_object() else {
+        return Err("MCP config must be a JSON object (e.g. {\"mcpServers\": {...}})".into());
+    };
+    let servers_val = if let Some(s) = root_obj.get("mcpServers").or_else(|| root_obj.get("mcp_servers")) {
+        s.clone()
+    } else {
+        val.clone()
+    };
+    let servers_map: BTreeMap<String, McpServerConfig> = serde_json::from_value(servers_val)
+        .map_err(|e| format!("Invalid mcpServers entry format: {e}"))?;
+
+    let mut clean_map: BTreeMap<String, McpServerConfig> = BTreeMap::new();
+    let mut saved_ids = Vec::new();
+    for (name, cfg) in servers_map {
+        let clean = name.trim().to_string();
+        if clean.is_empty() || is_self_referential_server_name(&clean) {
+            continue;
+        }
+        if !cfg.is_valid_transport() {
+            return Err(format!(
+                "Server '{clean}' needs either a non-empty 'command' (stdio) or an http(s) 'url'"
+            ));
+        }
+        saved_ids.push(clean.clone());
+        clean_map.insert(clean, cfg);
+    }
+
+    let dest = ensure_default_mcp_config_file();
+    let out = serde_json::json!({ "mcpServers": clean_map });
+    let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    std::fs::write(&dest, format!("{pretty}\n"))
+        .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+    Ok((saved_ids, dest))
+}
+
 /// Builds an ultra-compact `<mcp_servers>` Layer-1 index (< 150 tokens) purely from
 /// configured servers and disk caches (`agent-workspace/mcp_cache/<server>.json`) in < 1 ms
 /// without spawning any external process.
@@ -1388,7 +1490,7 @@ impl McpClientHub {
         Ok(arc)
     }
 
-    async fn invalidate_session(&self, workspace_root: &Path, server_name: &str) {
+    pub async fn invalidate_session(&self, workspace_root: &Path, server_name: &str) {
         let key = Self::session_key(workspace_root, server_name);
         let removed = {
             let mut guard = self.sessions.lock().await;
@@ -2107,6 +2209,40 @@ impl McpClientHub {
         )
     }
 
+    /// Snapshot of all currently LIVE connected MCP server sessions for this workspace (zero spawning).
+    pub async fn connected_servers_snapshot(&self, workspace_root: &Path) -> BTreeMap<String, Value> {
+        let canon = std::fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let prefix = format!("{}::", canon.to_string_lossy());
+        let pairs: Vec<(String, Arc<Mutex<LiveMcpSession>>)> = {
+            let guard = self.sessions.lock().await;
+            guard
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(&prefix)
+                        .map(|srv| (srv.to_string(), Arc::clone(v)))
+                })
+                .collect()
+        };
+        let mut out = BTreeMap::new();
+        for (srv, sess) in pairs {
+            let mut proc = sess.lock().await;
+            if proc.is_alive() {
+                let tools: Vec<String> = proc.cached_tools.iter().map(|t| t.name.clone()).collect();
+                out.insert(
+                    srv,
+                    json!({
+                        "alive": true,
+                        "transport": proc.transport_kind,
+                        "tool_count": tools.len(),
+                        "tools": tools,
+                    }),
+                );
+            }
+        }
+        out
+    }
+
     /// Structured live health check for UI MCP Hub Test buttons (`mcp_hub_health`).
     pub async fn health_report_structured(
         &self,
@@ -2126,11 +2262,13 @@ impl McpClientHub {
             match self.get_or_spawn(name, cfg, workspace_root).await {
                 Ok(sess) => {
                     let proc = sess.lock().await;
+                    let tool_names: Vec<String> = proc.cached_tools.iter().map(|t| t.name.clone()).collect();
                     out.push(json!({
                         "server": name,
                         "alive": true,
                         "latency_ms": t0.elapsed().as_millis() as u64,
-                        "tool_count": proc.cached_tools.len(),
+                        "tool_count": tool_names.len(),
+                        "tools": tool_names,
                         "transport": proc.transport_kind,
                         "error": Value::Null,
                     }));
@@ -2141,6 +2279,7 @@ impl McpClientHub {
                         "alive": false,
                         "latency_ms": t0.elapsed().as_millis() as u64,
                         "tool_count": 0,
+                        "tools": [],
                         "transport": cfg.transport_kind(),
                         "error": e,
                     }));

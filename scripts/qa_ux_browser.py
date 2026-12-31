@@ -536,6 +536,64 @@ try:
                     if item["cr"] < 3.0:
                         cr_fails.append({"theme": cname, **item})
             record("WB_09_wcag_contrast_5_themes_and_pixel", len(cr_fails) == 0, {"failures": cr_fails})
+
+            # WB_11 (v1.5.6): Compact scrollable work group (<=190px even with 20 steps!) + Prompt auto-resize capped at 35% of chat height
+            compact_and_prompt = page.evaluate("""async () => {
+                const tick = (ms = 50) => new Promise(r => setTimeout(r, ms));
+                const manyItems = [];
+                for (let k = 1; k <= 12; k++) {
+                    manyItems.push({ kind: 'thought', text: 'Inspecting step ' + k + '\\n' + 'Long analysis line '.repeat(25), durationMs: 7000 });
+                    manyItems.push({ kind: 'tool', name: 'run_script', label: 'Ran python script', ok: true, durationMs: 120 });
+                }
+                window.postMessage({
+                    type: 'sessionLoaded',
+                    session: {
+                        session_id: 'sess_compact_think',
+                        title: 'Long Work Group',
+                        messages: [
+                            { role: 'user', text: 'Run deep audit' },
+                            {
+                                role: 'assistant',
+                                text: 'Audit finished.',
+                                segments: [
+                                    { kind: 'work_group', focus: 'Ran python script', durationMs: 153000, items: manyItems },
+                                    { kind: 'speech', text: 'Audit finished.', isFinal: true }
+                                ]
+                            }
+                        ]
+                    }
+                }, '*');
+                await tick(70);
+                const wg = document.querySelector('.ag-work-group');
+                if (wg) wg.open = true;
+                await tick(40);
+                const wb = document.querySelector('.ag-work-body');
+                const wbH = wb ? Math.round(wb.getBoundingClientRect().height) : 0;
+                const wbScrollable = wb ? (wb.scrollHeight > wb.clientHeight + 20) : false;
+
+                // Test prompt input auto-resize capped at 35% of .app height
+                const appEl = document.querySelector('.app');
+                const appH = appEl ? appEl.clientHeight : window.innerHeight;
+                const expectedCap = Math.floor(appH * 0.35);
+                const inp = document.getElementById('promptInput');
+                inp.value = Array.from({ length: 35 }, (_, i) => 'Prompt line #' + (i + 1)).join('\\n');
+                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                await tick(30);
+                const inpH = Math.round(inp.getBoundingClientRect().height);
+                const inpScrollable = inp.scrollHeight > inp.clientHeight + 10;
+                return { wbH, wbScrollable, appH, expectedCap, inpH, inpScrollable };
+            }""")
+            record(
+                "WB_11_v156_compact_scrollable_thinking_and_35pct_prompt",
+                compact_and_prompt["wbH"] > 0
+                and compact_and_prompt["wbH"] <= 190
+                and compact_and_prompt["wbScrollable"]
+                and compact_and_prompt["inpH"] >= compact_and_prompt["expectedCap"] - 8
+                and compact_and_prompt["inpH"] <= compact_and_prompt["expectedCap"] + 8
+                and compact_and_prompt["inpScrollable"],
+                compact_and_prompt,
+            )
+
             record("WB_10_zero_workbench_console_errors", len(console_errs) == 0 and len(page_errs) == 0, {"console": console_errs, "page": page_errs})
             page.close()
 
@@ -598,6 +656,54 @@ try:
             sp.wait_for_timeout(240)
             sp_low = [x for x in sp.evaluate(CONTRAST_JS, [".sec-title", ".sec-sub", ".nav-item.active", ".btn.primary", "#setPromptDeliveryMode"]) if x["cr"] < 3.0]
             record("SP_03_daylight_contrast_settings", len(sp_low) == 0, {"low": sp_low})
+
+            # SP_05 (v1.5.6): External MCP Hub live connected status, discovered tools drawer, Add Server Form, & Inline JSON Config Editor
+            sp.locator(".nav-item[data-sec='tools']").click()
+            sp.wait_for_timeout(60)
+            mcp_ui = sp.evaluate("""async () => {
+                const tick = (ms = 40) => new Promise(r => setTimeout(r, ms));
+                window.postMessage({
+                    type: 'mcpHubList',
+                    presets: [{ id: 'memory', title: 'Persistent Memory', description: 'Graph memory', enabled: false }],
+                    configured: {
+                        'demo-stdio': { command: 'npx', args: ['-y', '@demo/mcp'], env: { DEMO_TOKEN: 'secret' }, disabled: false },
+                        'demo-http': { url: 'http://127.0.0.1:9999/mcp', headers: {}, env: {}, disabled: false }
+                    },
+                    sources: { 'demo-stdio': 'global', 'demo-http': 'workspace' },
+                    connected: { 'demo-stdio': { alive: true, transport: 'stdio', tool_count: 3, tools: ['search_docs', 'get_item', 'run_check'] } },
+                    cachedToolCounts: { 'demo-stdio': 3 },
+                    cachedTools: { 'demo-stdio': ['search_docs', 'get_item', 'run_check'] },
+                    configPath: 'C:/Reef/config/mcp_servers.json',
+                    rawJson: JSON.stringify({ mcpServers: { 'demo-stdio': { command: 'npx', args: ['-y', '@demo/mcp'] } } }, null, 2)
+                }, '*');
+                await tick(60);
+                const badgeText = document.getElementById('mcpSummaryBadge')?.innerText || '';
+                const cardText = document.getElementById('mcpHubCard')?.innerText || '';
+                const showsConnected = badgeText.includes('1 connected') && badgeText.includes('2 configured') && cardText.includes('Connected') && cardText.includes('3 discovered tools');
+
+                // Test structured Add Server Form -> Save & Connect
+                window.__postedMessages.length = 0;
+                document.getElementById('btnToggleMcpForm').click();
+                const formOpen = document.getElementById('mcpFormBox').classList.contains('show');
+                document.getElementById('mcpNewId').value = 'custom-api';
+                document.getElementById('mcpNewTransport').value = 'http';
+                document.getElementById('mcpNewTransport').dispatchEvent(new Event('change'));
+                document.getElementById('mcpNewCmd').value = 'https://mcp.example.com/sse';
+                document.getElementById('mcpNewArgs').value = 'Authorization=Bearer tok123';
+                document.getElementById('btnAddCustomMcp').click();
+                const formPosted = window.__postedMessages.some(m => m.type === 'addCustomMcp' && m.id === 'custom-api' && m.url === 'https://mcp.example.com/sse' && m.autoTest === true);
+
+                // Test Inline JSON Config Editor (zero file dialog needed!)
+                window.__postedMessages.length = 0;
+                document.getElementById('btnToggleMcpJson').click();
+                const jsonOpen = document.getElementById('mcpJsonBox').classList.contains('show');
+                document.getElementById('mcpJsonEditor').value = JSON.stringify({ mcpServers: { 'pasted-srv': { command: 'uvx', args: ['mcp-server-git'] } } }, null, 2);
+                document.getElementById('btnSaveMcpJson').click();
+                const jsonPosted = window.__postedMessages.some(m => m.type === 'importMcpJson' && m.replace === true && String(m.rawJson || '').includes('pasted-srv'));
+                return { badgeText, showsConnected, formOpen, formPosted, jsonOpen, jsonPosted };
+            }""")
+            record("SP_05_v156_mcp_hub_connected_form_and_inline_json", mcp_ui["showsConnected"] and mcp_ui["formOpen"] and mcp_ui["formPosted"] and mcp_ui["jsonOpen"] and mcp_ui["jsonPosted"], mcp_ui)
+
             record("SP_04_zero_settings_console_errors", len(sp_errs) == 0 and len(sp_perrs) == 0, {"console": sp_errs, "page": sp_perrs})
             sp.close()
         finally:

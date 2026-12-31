@@ -1,8 +1,8 @@
 ; Reef IDE 1-Click Windows x64 Standalone Installer & Seamless In-Place Upgrader (Inno Setup 6)
-; Compiles via: scripts\package_release.ps1 -Version 1.5.5 -BuildInstaller
+; Compiles via: scripts\package_release.ps1 -Version 1.5.6 -BuildInstaller
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.5"
+  #define MyAppVersion "1.5.6"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\Reef-stage"

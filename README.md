@@ -1,13 +1,13 @@
-# Reef IDE (`v1.5.5`)
+# Reef IDE (`v1.5.6`)
 
 **Reef IDE** là trình soạn thảo lập trình tích hợp trợ lý AI chạy độc lập trên **Windows 10/11 (64-bit)**. Tải 1 file `.exe` bấm cài là chạy ngay — không cần cài VS Code trước, không cần quyền Admin.
 
 ## Tải về & Cài đặt
 
-- **[Tải Reef-Setup-1.5.5-x64.exe (457.64 MB — Windows x64)](https://github.com/TheHilichurl/Reef/releases/latest/download/Reef-Setup-1.5.5-x64.exe)**
+- **[Tải Reef-Setup-1.5.6-x64.exe (Windows x64)](https://github.com/TheHilichurl/Reef/releases/latest/download/Reef-Setup-1.5.6-x64.exe)**
 - [Trang Releases & mã kiểm tra SHA-256](https://github.com/TheHilichurl/Reef/releases/latest)
 
-1. Nhấp đúp `Reef-Setup-1.5.5-x64.exe`. Nếu Windows hiện bảng xanh **SmartScreen**, bấm **More info -> Run anyway**.
+1. Nhấp đúp `Reef-Setup-1.5.6-x64.exe`. Nếu Windows hiện bảng xanh **SmartScreen**, bấm **More info -> Run anyway**.
 2. Bấm **Install** -> xong là app tự mở (có sẵn icon Desktop, Start Menu và chuột phải **Open with Reef** trên thư mục).
 3. **Cập nhật bản mới:** Chạy file `.exe` mới đè thẳng lên — tự đóng bản cũ và **giữ nguyên 100% cài đặt, theme, API Key, MCP và lịch sử chat**.
 
@@ -41,21 +41,22 @@
 | **Đính kèm nhanh bằng `@`** | `@ten_file`, `@folder:thu_muc`, `@symbol:ten_ham`, `@git` (status + diff), `@problems` (lỗi đỏ hiện tại). |
 | **Lệnh tắt bằng `/`** | `/plan`, `/research`, `/pc`, `/debug`, `/effort <mức>`, `/review`, `/compact`, `/undo`, `/theme`, `/clear`, `/bugreport`. |
 | **Tùy biến giao diện & Reefy** | **Settings -> Appearance** (Sáng/Tối, màu nền tự chọn, Coral RGB, phong cách **Pixel 2D**); **Settings -> Reefy Mascot** (bật/tắt, đổi kích thước/ngôn ngữ; chuột trái chọc, chuột phải cho ăn/xoa đầu, kéo thả dời vị trí). |
-| **Thông báo & Mở rộng** | Xong việc hiện **Windows Desktop Notification** góc màn hình (test tại **Settings -> General**). Cài thêm MCP, Skills (`.md`), Recipes, Schedules tại **Settings -> Tools & MCP**. Gợi ý code mờ (FIM) mặc định **TẮT (0 token)**, bật thủ công trong **Settings -> General**. |
+| **Thông báo & Mở rộng** | Xong việc hiện **Windows Desktop Notification** góc màn hình (test tại **Settings -> General**). Quản lý MCP trực quan tại **Settings -> Tools & MCP** (hiển thị đầy đủ MCP đang kết nối + danh sách tools, tạo/sửa bằng **Form** hoặc dán trực tiếp JSON không cần tạo file sẵn). Gợi ý code mờ (FIM) mặc định **TẮT (0 token)**, bật thủ công trong **Settings -> General**. |
 
 ---
 
-## Số liệu kỹ thuật thực đo (`v1.5.5`)
+## Số liệu kỹ thuật thực đo (`v1.5.6`)
 
 | Hạng mục | Số liệu thực tế |
 | :--- | :--- |
 | **Kiến trúc lõi** | 6 crates Rust (`harness-core`, `patch-engine`, `llm-client`, `agent-engine`, `mcp-server`, `desktop-app`) + Electron IDE runtime độc lập |
-| **Dung lượng đóng gói** | Bộ cài full: **`457.64 MB`** (gồm IDE + `bin/reef.exe` `12.37 MB` + `Reef.exe` `0.47 MB` + `ReefOCR.exe` PP-OCRv6 Vi/En + `Whisper-Small` INT8 ONNX) |
+| **Giới hạn Tool Turns** | **Không giới hạn lượt gọi tool** (mặc định chạy tới khi hoàn tất, chạm ngân sách ngày hoặc bạn bấm Stop) |
+| **Dung lượng đóng gói** | Bộ cài full: ~**`458 MB`** (gồm IDE + `bin/reef.exe` + `Reef.exe` + `ReefOCR.exe` PP-OCRv6 Vi/En + `Whisper-Small` INT8 ONNX) |
 | **Lập chỉ mục & Tìm kiếm code** | Rust BM25 + symbol index cục bộ (`.reef/index/`) — **`0` API token** |
 | **KV Prompt Cache** | Kiến trúc prefix tĩnh 2 tầng + nén phiên dài 50–100+ lượt, đạt **`>= 95%`** (thực đo `97–98.4%` trên gateway hỗ trợ cache) |
 | **Tốc độ ngắt (`Stop`)** | Ngắt shell bị treo + cây tiến trình con (`taskkill /T /F`) trong **`< 50 ms`**, **`0`** zombie process, watchdog cưỡng bức cứng `1.5s` |
-| **Ổn định cuộn giao diện** | **`0 px`** nhảy cuộn trên 40 lượt chat + live streaming + steering + auto-dequeue (đo trên Chromium thật) |
-| **Độ phủ kiểm thử tự động** | **`136/136`** Rust tests + **`27`** cụm JS Workbench VM tests + **`14/14`** Real-Browser Playwright tests (5 theme WCAG + Pixel 2D + `320px`/`780px`) + **`10/10`** Live `reef.exe` E2E tests (`0` chi phí API) |
+| **Ổn định giao diện** | **`0 px`** nhảy cuộn trên 40 lượt chat; vùng thinking thu gọn cuộn mượt (`<= 176 px`); ô nhập prompt tự giãn tối đa **`35%`** chiều cao khung chat; Reefy hỗ trợ **35 hoạt ảnh** (gồm `scripting`, `testing`, `debugging`, `analyzing`) |
+| **Độ phủ kiểm thử tự động** | **`137/137`** Rust tests + **`28`** cụm JS Workbench VM tests + **`16/16`** Real-Browser Playwright tests (5 theme WCAG + Pixel 2D + `320px`/`780px`) + **`12/12`** Live `reef.exe` E2E tests (`0` chi phí API) |
 | **Mức RAM thực tế** | ~**350–600 MB** khi rỗi (tương đương VS Code); tăng tạm thời khi chạy OCR/STT ONNX và tự giải phóng khi nhàn rỗi |
 | **Giới hạn hệ thống** | Chỉ hỗ trợ **Windows 10/11 x64**; tự dùng API Key (BYOK); `ReefOCR.exe` cần CPU có AVX2/FMA (CPU cũ tự fallback bỏ OCR); các công cụ tùy chọn như `git`, `Node.js`, `Python` chỉ cần nếu dùng tính năng tương ứng |
 
@@ -80,7 +81,7 @@ node scripts\qa_ux_matrix.mjs --skip-rust
 # Build release & chạy thử hoặc đóng gói bộ cài 1-click
 cargo build --release -p desktop-app
 .\Launch-Reef.cmd
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 1.5.5 -BuildInstaller
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 1.5.6 -BuildInstaller
 ```
 
 - **Bảo mật:** File theo dõi trong Git (`config/*.default.*`) không chứa mật khẩu, API Key hay đường dẫn cá nhân. Toàn bộ cấu hình riêng nằm trong `.gitignore`; API Key lưu mã hóa theo user Windows tại `%APPDATA%\Reef\vault.dpapi`.

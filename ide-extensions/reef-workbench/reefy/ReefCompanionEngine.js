@@ -157,6 +157,10 @@
     "idle_music",
     "coding_1",
     "coding_2",
+    "scripting",
+    "testing",
+    "debugging",
+    "analyzing",
     "thinking_1",
     "thinking_2",
     "review_1",
@@ -694,12 +698,44 @@
           hairLagY = -bodyY;
           tailFrame = Math.floor(t * 6.0) % 3;
           break;
+        case "scripting":
+          expr = Math.floor(t * 1.5) % 2 === 0 ? "neutral" : "smug";
+          bodyY = Math.round(Math.sin(t * 15) * 0.8);
+          headY = bodyY;
+          tailFrame = Math.floor(t * 5.2) % 3;
+          break;
+        case "testing":
+          expr = Math.floor(t * 1.4) % 2 === 0 ? "proud" : "starry";
+          bodyY = -Math.round(Math.abs(Math.sin(t * 5.0)) * 1.4);
+          headY = bodyY;
+          handOverlay = "hand_thumbs_up";
+          tailFrame = Math.floor(t * 5.5) % 3;
+          break;
+        case "debugging":
+          expr = "confused";
+          headX = Math.round(Math.sin(t * 3.8));
+          headY = Math.round(Math.sin(t * 2.2) * 0.5);
+          tailFrame = Math.floor(t * 2.4) % 3;
+          break;
+        case "analyzing":
+          expr = Math.floor(t * 1.2) % 3 === 0 ? "starry" : "neutral";
+          headX = Math.round(Math.sin(t * 2.0) * 0.7);
+          headY = 1;
+          tailFrame = Math.floor(t * 2.6) % 3;
+          break;
         case "thinking_1":
-        case "thinking_2":
           expr = "confused";
           headX = Math.round(Math.sin(t * 1.8) * 0.8);
           handOverlay = "hand_chin_think";
           tailFrame = Math.floor(t * 1.3) % 3;
+          break;
+        case "thinking_2":
+          expr = Math.floor(t * 1.1) % 3 === 0 ? "starry" : "confused";
+          headX = Math.round(Math.sin(t * 2.4));
+          bodyY = -Math.round(Math.abs(Math.sin(t * 2.4)) * 0.8);
+          headY = bodyY;
+          handOverlay = "hand_chin_think";
+          tailFrame = Math.floor(t * 3.0) % 3;
           break;
         case "review_1":
         case "review_2":
@@ -820,19 +856,86 @@
         ctx.fillStyle = c;
         ctx.fillRect(Math.round(x), Math.round(y), w, h);
       };
-      if (mode === "coding_1" || mode === "coding_2") {
+      if (mode === "coding_1" || mode === "coding_2" || mode === "scripting") {
         r(4, 24, 18, 22, "#161A26");
-        r(5, 25, 16, 20, "#151B2B");
-        r(5, 25, 16, 3, "#232C42");
+        r(5, 25, 16, 20, mode === "scripting" ? "#0D1714" : "#151B2B");
+        r(5, 25, 16, 3, mode === "scripting" ? "#162A22" : "#232C42");
         r(7, 26, 2, 1, "#EF4444");
         r(10, 26, 2, 1, "#F59E0B");
         r(13, 26, 2, 1, "#10B981");
-        const scroll = Math.floor(t * (mode === "coding_2" ? 7 : 3.5)) % 3;
-        r(7, 30 + scroll, 9, 1, accent);
-        r(7, 33, 11, 1, "#60A5FA");
-        r(7, 36, 7, 1, "#34D399");
-        r(7, 39, 10, 1, "#94A3B8");
-        if (Math.floor(t * 5) % 2 === 0) r(18, 39, 2, 1, accent);
+        const scroll = Math.floor(t * (mode === "coding_2" ? 7 : mode === "scripting" ? 6 : 3.5)) % 3;
+        if (mode === "scripting") {
+          // Animated green CLI terminal prompt >_ + streaming stdout bars
+          r(7, 30, 2, 1, "#22C55E");
+          r(10, 30, 8, 1, "#86EFAC");
+          r(7, 33 + scroll, 11, 1, "#38BDF8");
+          r(7, 37, 9, 1, "#4ADE80");
+          if (Math.floor(t * 6) % 2 === 0) r(7, 41, 3, 2, "#22C55E");
+          // Secondary right-side mini output badge
+          r(58, 25, 17, 16, "#161A26");
+          r(59, 26, 15, 14, "#0F172A");
+          r(61, 29, 9, 1, accent);
+          r(61, 32, 11, 1, "#34D399");
+          r(61, 35, 7, 1, "#FBBF24");
+        } else {
+          r(7, 30 + scroll, 9, 1, accent);
+          r(7, 33, 11, 1, "#60A5FA");
+          r(7, 36, 7, 1, "#34D399");
+          r(7, 39, 10, 1, "#94A3B8");
+          if (Math.floor(t * 5) % 2 === 0) r(18, 39, 2, 1, accent);
+        }
+      } else if (mode === "testing") {
+        // Holographic live test-suite checklist ticking green checkmarks
+        r(55, 20, 21, 26, "#161A26");
+        r(56, 21, 19, 24, "#131C2B");
+        r(56, 21, 19, 3, "#1E293B");
+        const passedRows = 1 + (Math.floor(t * 2.2) % 4);
+        for (let row = 0; row < 4; row++) {
+          const ry = 26 + row * 5;
+          const ok = row < passedRows;
+          r(58, ry, 3, 3, ok ? "#22C55E" : "#334155");
+          if (ok) r(59, ry + 1, 1, 1, "#FFFFFF");
+          r(63, ry + 1, ok ? 10 : 7, 1, ok ? "#86EFAC" : "#64748B");
+        }
+      } else if (mode === "debugging") {
+        // Red/amber bug inspector panel with animated scan line
+        r(55, 22, 20, 22, "#161A26");
+        r(56, 23, 18, 20, "#1E141B");
+        // Tiny pixel bug glyph inside panel
+        const pulse = Math.floor(t * 5) % 2 === 0;
+        r(63, 28, 4, 5, pulse ? "#F43F5E" : "#FB7185");
+        r(61, 29, 2, 1, "#FCA5A5");
+        r(67, 29, 2, 1, "#FCA5A5");
+        r(61, 32, 2, 1, "#FCA5A5");
+        r(67, 32, 2, 1, "#FCA5A5");
+        r(57, 25 + Math.floor((t * 12) % 16), 16, 1, "rgba(244,63,94,0.55)");
+        r(58, 38, 14, 1, "#FBBF24");
+      } else if (mode === "analyzing") {
+        // Floating holographic bar chart & metrics waveform
+        r(55, 21, 21, 23, "#161A26");
+        r(56, 22, 19, 21, "#121A2B");
+        const h1 = 4 + Math.floor((Math.sin(t * 4.0) + 1) * 4);
+        const h2 = 5 + Math.floor((Math.cos(t * 3.5) + 1) * 5);
+        const h3 = 4 + Math.floor((Math.sin(t * 5.2 + 1) + 1) * 4.5);
+        const h4 = 6 + Math.floor((Math.cos(t * 2.8 + 2) + 1) * 4);
+        r(58, 41 - h1, 3, h1, "#38BDF8");
+        r(62, 41 - h2, 3, h2, accent);
+        r(66, 41 - h3, 3, h3, "#34D399");
+        r(70, 41 - h4, 3, h4, "#A78BFA");
+      } else if (mode === "thinking_2") {
+        // Glowing pixel lightbulb + animated idea rays above Reefy
+        const bob = Math.round(Math.sin(t * 4.0));
+        const glow = Math.floor(t * 4.5) % 2 === 0;
+        const bx = 59;
+        const by = 12 + bob;
+        r(bx + 1, by, 6, 6, glow ? "#FDE047" : "#FACC15");
+        r(bx + 2, by + 1, 2, 2, "#FEF9C3");
+        r(bx + 2, by + 6, 4, 2, "#94A3B8");
+        if (glow) {
+          r(bx + 3, by - 3, 2, 2, "#FEF08A");
+          r(bx - 2, by + 2, 2, 1, "#FEF08A");
+          r(bx + 8, by + 2, 2, 1, "#FEF08A");
+        }
       } else if (mode === "review_1" || mode === "review_2") {
         const sx = mode === "review_1" ? 4 : 56;
         r(sx, 24, 19, 22, "#161A26");
@@ -843,6 +946,7 @@
         r(sx + 3, 32, 7, 1, "#F87171");
         r(sx + 3, 36, 13, 1, "#60A5FA");
         r(sx + 3, 39, 8, 1, "#94A3B8");
+        r(sx + 2, 27 + Math.floor((t * 10) % 15), 15, 1, "rgba(96,165,250,0.45)");
       } else if (mode === "idle_tea") {
         if (this.rigImages["prop_zabuton"]) ctx.drawImage(this.rigImages["prop_zabuton"], 0, 0);
       } else if (mode === "search_2") {
@@ -884,14 +988,14 @@
         if (this.rigImages["prop_teacup_hand"]) {
           ctx.drawImage(this.rigImages["prop_teacup_hand"], 0, Math.round(Math.sin(t * 2.4) * 1.5));
         }
-      } else if (mode === "idle_read") {
+      } else if (mode === "idle_read" || mode === "analyzing") {
         const bob = Math.round(Math.sin(t * 2.4) * 0.5);
         if (this.rigImages["prop_book"]) ctx.drawImage(this.rigImages["prop_book"], 0, bob);
         r(32, 53 + bob, 2, 9, accent);
-      } else if (mode === "coding_1" || mode === "coding_2") {
+      } else if (mode === "coding_1" || mode === "coding_2" || mode === "scripting") {
         if (this.rigImages["prop_coding_fg"]) ctx.drawImage(this.rigImages["prop_coding_fg"], 0, 0);
-        r(22 + (Math.floor(t * (mode === "coding_2" ? 18 : 9)) % 20), 60, 3, 2, accent);
-        const tap = Math.floor(t * (mode === "coding_2" ? 16 : 8)) % 2;
+        r(22 + (Math.floor(t * (mode === "coding_2" ? 18 : mode === "scripting" ? 14 : 9)) % 20), 60, 3, 2, mode === "scripting" ? "#22C55E" : accent);
+        const tap = Math.floor(t * (mode === "coding_2" ? 16 : mode === "scripting" ? 12 : 8)) % 2;
         r(24, 56 + tap, 4, 3, "#161A26");
         r(25, 57 + tap, 2, 1, "#FAE0C8");
         r(38, 57 - tap, 4, 3, "#161A26");
@@ -906,9 +1010,9 @@
           r(22 - cOff, 44 + cOff, 2, 2, "#F59E0B");
           r(42 + cOff, 43 + cOff, 2, 2, "#FDE68A");
         }
-      } else if (mode === "search_1") {
+      } else if (mode === "search_1" || mode === "debugging") {
         if (this.rigImages["prop_magnifier"]) {
-          ctx.drawImage(this.rigImages["prop_magnifier"], Math.round(Math.sin(t * 3.2) * 3), bodyY);
+          ctx.drawImage(this.rigImages["prop_magnifier"], Math.round(Math.sin(t * (mode === "debugging" ? 4.2 : 3.2)) * 3), bodyY);
         }
       } else if (mode === "search_2") {
         const pulse = Math.round(Math.sin(t * 5.0));

@@ -667,6 +667,10 @@
     "idle_music",
     "coding_1",
     "coding_2",
+    "scripting",
+    "testing",
+    "debugging",
+    "analyzing",
     "thinking_1",
     "thinking_2",
     "review_1",
@@ -988,19 +992,15 @@
     if (ok === false) return "error";
     const t = String(toolName || "").toLowerCase();
     const l = String(label || "").toLowerCase();
+    const combo = `${t} ${l}`;
     if (t === "ask_user") return "waiting";
     if (t === "file_write" || t === "apply_patch" || t === "file_edit" || t === "replace_lines") {
       return Number(durationMs || 0) > 0 && Number(durationMs) < 350 ? "coding_2" : "coding_1";
     }
-    if (
-      t === "read_file" ||
-      t === "file_read" ||
-      t === "list_dir" ||
-      t === "grep_search" ||
-      t === "find_files" ||
-      t === "code_search" ||
-      t === "symbol_search"
-    ) {
+    if (t === "read_file" || t === "file_read") {
+      return /\.(md|txt|pdf|docx|toml|json|yaml)\b/i.test(l) ? "idle_read" : "analyzing";
+    }
+    if (t === "list_dir" || t === "grep_search" || t === "find_files" || t === "code_search" || t === "symbol_search") {
       return "search_1";
     }
     if (t === "web_search" || t === "web_fetch" || t === "mcp_search_tools" || t.startsWith("browser_")) {
@@ -1009,10 +1009,19 @@
     if (t === "git_diff" || t === "git_status" || t === "get_diagnostics" || t.startsWith("lsp_")) {
       return "review_1";
     }
-    if (/package|release|deploy|git_push/i.test(`${t} ${l}`)) {
+    if (t.startsWith("debug_") || /\b(debug|gdb|lldb|frida|trace|dump|disasm|error|crash)\b/i.test(combo)) {
+      return "debugging";
+    }
+    if (/\b(test|pytest|jest|vitest|cargo test|npm test|qa_)\b/i.test(combo)) {
+      return "testing";
+    }
+    if (/package|release|deploy|git\s+push|publish/i.test(combo)) {
       return "deploying";
     }
-    if (t === "run_cmd" || t === "run_command" || t === "run_script" || t === "bg_start" || t === "mcp_call_batch") {
+    if (t === "run_script" || /\b(python|node|powershell|pwsh|script)\b/i.test(combo)) {
+      return "scripting";
+    }
+    if (t === "run_cmd" || t === "run_command" || t === "bg_start" || t === "mcp_call_batch") {
       return "building";
     }
     return "thinking_1";
@@ -1419,6 +1428,7 @@
           const txt = typeof removed === "string" ? removed : removed.text || "";
           if ($("promptInput")) {
             $("promptInput").value = txt;
+            autoResizePrompt();
             if (typeof $("promptInput").focus === "function") $("promptInput").focus();
           }
           renderQueueBar();
@@ -2417,6 +2427,8 @@
         ? `${toolItems.length} step${toolItems.length === 1 ? "" : "s"}`
         : "Thought";
     const durStr = seg.durationMs >= 800 ? fmtCalmSeconds(seg.durationMs) : "";
+    const stepStr = items.length >= 2 ? `${items.length} steps` : "";
+    const metaParts = [stepStr, durStr].filter(Boolean).join(" · ");
     const bodyHtml = items
       .map((it) => {
         if (!it) return "";
@@ -2428,7 +2440,7 @@
     return `<details class="ag-work-group activity-group" ${openByDefault ? "open" : ""}>
       <summary class="ag-focus-header activity-summary">
         <span class="ag-focus-title">${esc(title)}</span>
-        <span class="ag-focus-meta">${durStr ? `<span>${esc(durStr)}</span>` : ""}<span class="ag-chev thought-chev">${ICONS.chevR}</span></span>
+        <span class="ag-focus-meta">${metaParts ? `<span>${esc(metaParts)}</span>` : ""}<span class="ag-chev thought-chev">${ICONS.chevR}</span></span>
       </summary>
       <div class="ag-work-body activity-body">${bodyHtml}</div>
     </details>`;
@@ -2668,7 +2680,11 @@
     if (thoughtEl) {
       thoughtEl.classList.toggle("live-slot-hidden", !hasThink);
       if (hasThink && thoughtEl.textContent !== thoughtText) {
+        const thNearBot = thoughtEl.scrollHeight - thoughtEl.scrollTop - thoughtEl.clientHeight <= 40;
         thoughtEl.textContent = thoughtText;
+        if (thNearBot && thoughtEl.scrollHeight > thoughtEl.clientHeight) {
+          thoughtEl.scrollTop = thoughtEl.scrollHeight;
+        }
       }
     }
     const thinkLbl = $("liveThinkLabel");
@@ -2681,6 +2697,8 @@
     // 4. Update active work_group's completed steps container ONLY when item signature changes
     const toolsEl = $("liveToolSteps");
     const priorSig = priorItems.length + ":" + (m.tools || []).length;
+    const bodyWrap = $("liveActivityBody");
+    const bodyWasNearBot = !bodyWrap || (bodyWrap.scrollHeight - bodyWrap.scrollTop - bodyWrap.clientHeight <= 56);
     if (toolsEl) {
       toolsEl.classList.toggle("live-slot-hidden", priorItems.length === 0);
       if (m._renderedToolSig !== priorSig) {
@@ -2700,8 +2718,12 @@
 
     // 5. Reveal activity body & auto-open details once content arrives (unless user manually toggled)
     const hasBody = hasThink || priorItems.length > 0;
-    const bodyWrap = $("liveActivityBody");
-    if (bodyWrap) bodyWrap.classList.toggle("live-slot-hidden", !hasBody);
+    if (bodyWrap) {
+      bodyWrap.classList.toggle("live-slot-hidden", !hasBody);
+      if (hasBody && bodyWasNearBot && bodyWrap.scrollHeight > bodyWrap.clientHeight) {
+        bodyWrap.scrollTop = bodyWrap.scrollHeight;
+      }
+    }
     const groupEl = $("liveActivityGroup");
     if (groupEl) {
       const hideLiveGroup = !hasBody && committedSegs.length > 0 && !activeWg;
@@ -3690,6 +3712,7 @@
       return;
     }
     $("promptInput").value = "";
+    autoResizePrompt();
     $("slashMenu").classList.remove("show");
     if ($("mentionMenu")) $("mentionMenu").classList.remove("show");
     state.mentionActive = false;
@@ -4492,7 +4515,20 @@
     return false;
   }
 
+  function autoResizePrompt() {
+    const inp = $("promptInput");
+    if (!inp || !inp.style) return;
+    const appEl = typeof document !== "undefined" && document.querySelector ? document.querySelector(".app") : null;
+    const totalH = (appEl && appEl.clientHeight) || (typeof window !== "undefined" && window.innerHeight) || 720;
+    const maxPx = Math.max(88, Math.floor(totalH * 0.35));
+    inp.style.maxHeight = maxPx + "px";
+    inp.style.height = "auto";
+    const sh = Number(inp.scrollHeight || 44);
+    inp.style.height = Math.max(44, Math.min(sh, maxPx)) + "px";
+  }
+
   $("promptInput").addEventListener("input", () => {
+    autoResizePrompt();
     const v = $("promptInput").value;
     if (renderSlashMenuForValue(v)) return;
 
@@ -4523,6 +4559,7 @@
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("resize", () => {
+      autoResizePrompt();
       if (!state.messages.length && !state.currentAssistant) {
         postChatEmptyStageAnchor(true);
       }
@@ -5409,12 +5446,14 @@
           const s = typeof inp.selectionStart === "number" ? inp.selectionStart : inp.value.length;
           const e = typeof inp.selectionEnd === "number" ? inp.selectionEnd : inp.value.length;
           inp.value = inp.value.slice(0, s) + msg.text + inp.value.slice(e);
+          autoResizePrompt();
           if (typeof inp.focus === "function") inp.focus();
         }
         break;
       }
       case "prefillPrompt":
         $("promptInput").value = msg.prompt || "";
+        autoResizePrompt();
         $("promptInput").focus();
         if (msg.autoSend) sendPrompt(msg.prompt || "");
         break;

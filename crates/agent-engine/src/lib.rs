@@ -334,7 +334,7 @@ pub fn default_reef_system_prompt() -> String {
 7. Live Self-Discovery & Full-Spectrum Tools: Never assume which external MCP servers, local skills, or host tools are currently installed or online — discover live availability on demand (`mcp_health` / `mcp_list` / `mcp_search_tools` -> call directly via `mcp_call` or `mcp_call_batch` using the returned inline signatures without calling `mcp_describe_tool` unless a nested `{...}` schema is shown; `list_skills` / `read_skill`, `system_info`). Use `code_search` for 0-token local codebase navigation and `query_data(mode="sql")` for SQLite. `read_file` handles Code, Office, PDF (`visual=true`), Video (`fps`/`start_ms`/`end_ms`), Audio, ZIP/APK/VSIX, SQLite, and Binaries; use `read_screen(mode="ocr"|"image")` + `ui_tree`/`window_control` before `gui_action`, `browser_*` for headless web, `render_widget` for inline HTML/SVG, `spawn_worker`/`define_subagent`/`send_agent_message`/`run_workflow` for 3+ parallel/staged streams, and `save_memory` for durable preferences.
 8. End-to-End Language Parity: Strictly match the user's prompt language across EVERY user-facing output — chat replies, `ask_user` prompts/options, `update_plan` steps, AND all prose/docs/Markdown/reports/artifacts newly authored via `file_write` or `write_artifact` (e.g. Vietnamese prompt -> write both the chat reply and any new `.md`/report files in natural Vietnamese), unless the user explicitly asks for another language or you are patching an existing file that already uses a different language. Keep replies concise and strictly grounded in verified results.
 9. Reefy Companion Control: Express live work/analysis through Reefy's pixel speech bubble via optional inline `<reefy s="STATE" z="ZONE">short text</reefy>` (auto-stripped from chat, 0 extra turns).
-   - Work `s`: `thinking_1`, `thinking_2`, `search_1` (read/analyze/grep), `search_2` (web/browser/scan), `coding_1` (write/edit), `coding_2` (fast edit/copy), `review_1`, `review_2` (diff/audit/screen), `building` (run/build/test), `deploying` (package/deploy/push), `waiting` (ask/wait), `error`.
+   - Work `s`: `thinking_1`, `thinking_2`, `analyzing`, `search_1`, `search_2`, `coding_1`, `coding_2`, `scripting`, `testing`, `debugging`, `review_1`, `review_2`, `building`, `deploying`, `waiting`, `error`.
    - Mood `s`: `expr_happy`, `expr_proud`, `expr_proud_smug`, `expr_smug`, `expr_starry`, `expr_confused`, `expr_shocked`, `expr_shy`, `expr_annoyed`.
    - Idle `s`: `idle_stand`, `idle_tea`, `idle_read`, `idle_music`, `idle_stretch`, `idle_sleep`, `interact_snack`.
    - Zones `z`: `editor`, `explorer`, `panel`, `statusbar`, `chat`.
@@ -356,12 +356,16 @@ fn normalize_reefy_state(raw: &str) -> Option<String> {
     let mapped = match low.as_str() {
         "coding" | "code" | "write" | "edit" | "patch" => "coding_1",
         "coding_fast" | "fast_code" | "copy" => "coding_2",
+        "script" | "python" | "shell" | "terminal" => "scripting",
+        "test" | "tests" | "verify" => "testing",
+        "debug" | "bug" | "trace" => "debugging",
+        "analyze" | "analysis" | "data" => "analyzing",
         "thinking" | "think" | "plan" => "thinking_1",
         "deep_think" => "thinking_2",
         "search" | "read" | "inspect" | "find" => "search_1",
         "web" | "scan" | "browse" => "search_2",
         "review" | "diff" | "check" => "review_1",
-        "build" | "test" | "run" | "compile" => "building",
+        "build" | "run" | "compile" => "building",
         "deploy" | "package" | "release" | "publish" => "deploying",
         "wait" | "ask" => "waiting",
         "fail" | "err" => "error",
@@ -388,6 +392,10 @@ fn normalize_reefy_state(raw: &str) -> Option<String> {
         "idle_music",
         "coding_1",
         "coding_2",
+        "scripting",
+        "testing",
+        "debugging",
+        "analyzing",
         "thinking_1",
         "thinking_2",
         "review_1",
@@ -1451,10 +1459,17 @@ impl AgentEngine {
             .clone()
             .unwrap_or_else(|| format!("sess_{}", job_id));
         let sys_cfg = self.config.get().system;
-        let max_turns = req
-            .max_turns
-            .unwrap_or(sys_cfg.max_worker_tool_turns)
-            .max(1);
+        let max_turns = match req.max_turns {
+            Some(0) => u32::MAX,
+            Some(n) => n,
+            None => {
+                if sys_cfg.unlimited_tool_turns || sys_cfg.max_worker_tool_turns == 0 {
+                    u32::MAX
+                } else {
+                    sys_cfg.max_worker_tool_turns
+                }
+            }
+        };
         let compaction_ceiling = sys_cfg.effective_compaction_ceiling(context_window, cache_mode);
 
         let is_ws_rel_lockable = |p: &str| -> bool {
@@ -2597,7 +2612,8 @@ impl AgentEngine {
             (u32::MAX, u32::MAX)
         };
 
-        for turn in 1..=max_turns {
+        let effective_max_turns = if max_turns == 0 { u32::MAX } else { max_turns };
+        for turn in 1..=effective_max_turns {
             if cancel.is_cancelled() {
                 return Err(EngineError::Llm(LlmError::Cancelled));
             }
@@ -2933,7 +2949,7 @@ impl AgentEngine {
                 && !deliverable_nudged
                 && !hard_stop_armed
                 && !requested_output_files.is_empty()
-                && turn < max_turns
+                && turn < effective_max_turns
             {
                 let missing: Vec<&String> = requested_output_files
                     .iter()
@@ -2988,7 +3004,7 @@ impl AgentEngine {
                             messages,
                         )
                         .await
-                        && turn < max_turns
+                        && turn < effective_max_turns
                     {
                         hard_stop_armed = false;
                         continue;
@@ -7857,6 +7873,20 @@ mod tests {
         let (unclosed_out, unclosed_dirs) = strip_reefy_directives("Hi <reefy s=\"coding_1\">unfinished");
         assert_eq!(unclosed_out, "Hi <reefy s=\"coding_1\">unfinished");
         assert!(unclosed_dirs.is_empty());
+
+        // 4. v1.5.6 rich work states & aliases normalize cleanly
+        for (raw, expected) in [
+            ("scripting", "scripting"),
+            ("python", "scripting"),
+            ("testing", "testing"),
+            ("test", "testing"),
+            ("debugging", "debugging"),
+            ("bug", "debugging"),
+            ("analyzing", "analyzing"),
+            ("analyze", "analyzing"),
+        ] {
+            assert_eq!(normalize_reefy_state(raw).as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]

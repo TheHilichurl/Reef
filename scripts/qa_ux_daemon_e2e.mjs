@@ -463,6 +463,59 @@ try {
     capsP12.active_model === "mock/model-b" && capsP12.active_effort === "high" && mA?.effort_override === "low",
     { active_model: capsP12.active_model, active_effort: capsP12.active_effort, modelAEffort: mA?.effort_override }
   );
+
+  // E2E_11 (v1.5.6): Unlimited Tool Turns — prove a run executing 66 distinct tool turns (> old 64 cap) completes cleanly!
+  let deepTurn = 0;
+  mockHandler = (req, res, body) => {
+    deepTurn++;
+    if (deepTurn <= 66) {
+      // Unique distinct file_write calls so identical-loop detector stays idle while exercising >64 real tool turns!
+      sendToolCallSse(
+        res,
+        `call_deep_${deepTurn}`,
+        "file_write",
+        { path: `deep_steps/step_${deepTurn}.txt`, content: `turn=${deepTurn}\n` },
+        body.model
+      );
+    } else {
+      sendSimpleTextSse(res, `UNLIMITED_TURNS_OK_66`, body.model);
+    }
+  };
+  const deepRes = await callPipe(
+    "agent_run",
+    { workspace: WS_EN, session_id: "sess_unlimited_66", model: "mock/model-a", prompt: "Create 66 numbered step files in deep_steps/." },
+    null,
+    45000
+  );
+  record(
+    "E2E_11_v156_unlimited_tool_turns_past_64",
+    deepTurn === 67 && String(deepRes.final_text || "").includes("UNLIMITED_TURNS_OK_66") && fs.existsSync(path.join(WS_EN, "deep_steps", "step_66.txt")),
+    { turnsExecuted: deepTurn, finalText: deepRes.final_text }
+  );
+
+  // E2E_12 (v1.5.6): Inline MCP JSON config creation/save + rich mcp_hub_list metadata
+  const inlineCfg = JSON.stringify({
+    mcpServers: {
+      "inline-demo-srv": {
+        command: "node",
+        args: ["-e", "process.exit(0)"],
+        env: { DEMO_MODE: "1" },
+      },
+    },
+  });
+  const saveImp = await callPipe("mcp_hub_import_json", { workspace: WS_EN, raw_json: inlineCfg, replace: true });
+  const hubAfter = await callPipe("mcp_hub_list", { workspace: WS_EN });
+  record(
+    "E2E_12_v156_mcp_hub_inline_json_and_status_list",
+    saveImp.ok === true &&
+      Array.isArray(saveImp.imported) &&
+      saveImp.imported.includes("inline-demo-srv") &&
+      !!hubAfter.configured?.["inline-demo-srv"] &&
+      typeof hubAfter.raw_json === "string" &&
+      hubAfter.raw_json.includes("inline-demo-srv") &&
+      typeof hubAfter.connected === "object",
+    { imported: saveImp.imported, hasConfigured: !!hubAfter.configured?.["inline-demo-srv"], configPath: hubAfter.config_path }
+  );
 } finally {
   try { daemon.kill(); } catch {}
   try { mockServer.close(); } catch {}

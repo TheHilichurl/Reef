@@ -31,7 +31,7 @@ const brand = require(path.join(EXT_DIR, "brand.js"));
 const modelIcons = require(path.join(EXT_DIR, "model_icons.js"));
 const iconEngine = require(path.join(EXT_DIR, "icon_engine.js"));
 assert.equal(brand.BRAND.name, "Reef");
-assert.equal(brand.BRAND.version, "1.5.5", "Brand version must be 1.5.5");
+assert.equal(brand.BRAND.version, "1.5.6", "Brand version must be 1.5.6");
 // Verify Custom Background (WCAG auto Dark/Light surface ladder) & Pixel 2D Style
 const customDarkBg = brand.resolveTheme("obsidian", "#ff3b7f", "#0b1220", "standard");
 assert.equal(customDarkBg.bg, "#0b1220");
@@ -48,7 +48,10 @@ assert.ok(brand.buildAppIconSvg(customLightPixel, 52).includes('rx="0"'), "Pixel
 // Verify Reefy SDK v6.5 assets & dual-mode engine
 const reefySdk = require(path.join(EXT_DIR, "reefy", "ReefCompanionEngine.js"));
 assert.equal(reefySdk.ASSET_KEYS.length, 102, "Reefy SDK v6.5 must expose all 102 layered PNG keys");
-assert.equal(reefySdk.ALL_STATES.length, 31, "Reefy SDK v6.5 must expose all 31 states");
+assert.equal(reefySdk.ALL_STATES.length, 35, "Reefy SDK v6.5 must expose all 35 states (incl. scripting/testing/debugging/analyzing)");
+for (const s of ["scripting", "testing", "debugging", "analyzing"]) {
+  assert.ok(reefySdk.ALL_STATES.includes(s), `Missing Reefy work state: ${s}`);
+}
 assert.equal(reefySdk.SKINS_CATALOG.length, 7);
 assert.equal(reefySdk.HAIR_CATALOG.length, 4);
 assert.equal(reefySdk.COSMETICS_CATALOG.length, 8);
@@ -1179,4 +1182,27 @@ assert.ok(spSrc.includes('$("setBudget").addEventListener("change"') && spSrc.in
 assert.ok(spSrc.includes('id="btnCopyUxDiag"') && wvSrc.includes('"/bugreport"') && extSrc.includes('case "copyUxDiagnostics":'), "UX Diagnostics button and /bugreport command must be wired");
 assert.ok(spSrc.includes('id="btnTestDesktopNotify"') && extSrc.includes("_sendOsDesktopNotification") && !extSrc.slice(extSrc.indexOf("_notifyTaskComplete("), extSrc.indexOf("async refreshStatus(")).includes("showInformationMessage"), "Task completion notifications must use native Windows OS desktop toast, NEVER in-IDE showInformationMessage");
 
-console.log("ALL REEF v1.5.5 WORKBENCH, UX HARDENING (9/9 BUGS), MULTI-WINDOW, DIAGNOSTICS & NATIVE OS NOTIFICATION TESTS PASSED (100%)");
+// 28. v1.5.6 Unlimited Tool Turns, Upgraded MCP Hub (Connected/Form/Inline JSON), Compact Scrollable Thinking, 35% Prompt & Rich Reefy Animations
+assert.ok(
+  spSrc.includes('id="mcpFormBox"') &&
+    spSrc.includes('id="mcpJsonBox"') &&
+    spSrc.includes('id="mcpJsonEditor"') &&
+    spSrc.includes('id="mcpSummaryBadge"') &&
+    spSrc.includes('id="btnSaveMcpJson"') &&
+    spSrc.includes('id="btnMergeMcpJson"'),
+  "Settings Tools & MCP tab must provide live connected summary, inline Add/Edit form, and direct JSON config editor"
+);
+assert.ok(
+  cssSrc.includes("max-height: 176px") && cssSrc.includes("max-height: 112px") && cssSrc.includes("max-height: 35vh"),
+  "CSS must cap thinking/work groups with compact internal scroll and allow prompt input up to 35% height"
+);
+assert.ok(
+  wvSrc.includes("function autoResizePrompt()") && wvSrc.includes("totalH * 0.35"),
+  "webview.js must dynamically resize #promptInput up to 35% of chat height"
+);
+assert.ok(
+  extSrc.includes("_pickVariedWorkState(") && extSrc.includes("_throttleBusyZone(") && extSrc.includes('"scripting"') && extSrc.includes('"debugging"'),
+  "extension.js must rotate Reefy work animations cleanly and throttle rapid cross-pane walking"
+);
+
+console.log("ALL REEF v1.5.6 WORKBENCH, UX HARDENING, MCP HUB FORM/JSON, COMPACT THINKING, 35% PROMPT & REEFY TESTS PASSED (100%)");

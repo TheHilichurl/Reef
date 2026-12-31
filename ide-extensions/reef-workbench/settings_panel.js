@@ -1113,11 +1113,15 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
                 <div class="pill-grid" id="reefyDemoStates">
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="idle_stand">Idle</button>
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="coding_1">Coding</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="scripting">Scripting</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="testing">Testing</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="debugging">Debugging</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="analyzing">Analyzing</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="thinking_2">Idea</button>
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="search_1">Searching</button>
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="building">Building</button>
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="review_1">Review</button>
-                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="idle_tea">Tea</button>
-                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="idle_sleep">Sleep</button>
+                  <button type="button" class="btn sm reefy-demo-btn" data-rstate="deploying">Deploy</button>
                   <button type="button" class="btn sm reefy-demo-btn" data-rstate="expr_proud">Proud</button>
                 </div>
               </div>
@@ -1316,13 +1320,80 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
           <div class="setting-card" id="toolsEngineCard"></div>
 
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:22px;margin-bottom:8px">
-            <h2 class="sub-heading" style="margin:0">External MCP Hub</h2>
-            <div style="display:flex;gap:6px">
-              <button class="btn sm" id="btnTestAllMcp" data-tip="Run live health probe on all configured MCP servers">Test All</button>
-              <button class="btn primary sm" id="btnImportMcpJson" data-tip="Import standard MCP server definitions from a JSON file">Import MCP JSON</button>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h2 class="sub-heading" style="margin:0">External MCP Hub</h2>
+              <span class="badge" id="mcpSummaryBadge">0 connected · 0 configured</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn primary sm" id="btnToggleMcpForm" data-tip="Add or edit an MCP server with a simple form">+ Add Server</button>
+              <button type="button" class="btn sm" id="btnToggleMcpJson" data-tip="Paste or edit mcp_servers.json directly without creating a file">Edit / Paste JSON</button>
+              <button type="button" class="btn sm" id="btnTestAllMcp" data-tip="Connect &amp; probe all configured MCP servers live">Test All</button>
+              <button type="button" class="btn sm" id="btnImportMcpJson" data-tip="Import server definitions from an existing JSON file">Import File</button>
             </div>
           </div>
-          <div class="setting-card" id="mcpHubCard"></div>
+          <div class="setting-card" id="mcpHubWrap">
+            <div class="skill-editor-box" id="mcpFormBox">
+              <div class="grid-2">
+                <div class="field">
+                  <label for="mcpNewId">Server Name (ID)</label>
+                  <input type="text" id="mcpNewId" placeholder="e.g. filesystem, github, my-mcp" />
+                </div>
+                <div class="field">
+                  <label for="mcpNewTransport">Transport</label>
+                  <select id="mcpNewTransport">
+                    <option value="stdio">Local Command (stdio)</option>
+                    <option value="http">Remote URL (HTTP / Streamable / SSE)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="mcpNewCmd" id="mcpNewCmdLbl">Command</label>
+                  <input type="text" id="mcpNewCmd" placeholder="e.g. npx, uvx, node, python, C:\path\server.exe" />
+                </div>
+                <div class="field">
+                  <label for="mcpNewArgs" id="mcpNewArgsLbl">Arguments (space-separated)</label>
+                  <input type="text" id="mcpNewArgs" placeholder="e.g. -y @modelcontextprotocol/server-memory" />
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:10px">
+                <label for="mcpNewEnv">Environment Variables (optional, <code>KEY=VALUE</code> per line or comma-separated)</label>
+                <textarea id="mcpNewEnv" rows="2" placeholder="API_KEY=your_token&#10;NODE_ENV=production" style="width:100%;min-height:48px;resize:vertical;font-family:var(--font-mono);font-size:12px;line-height:1.4"></textarea>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <span id="mcpFormStatus" style="font-size:12px;color:var(--muted)"></span>
+                <div style="display:flex;gap:8px">
+                  <button type="button" class="btn sm" id="btnCancelMcpForm">Cancel</button>
+                  <button type="button" class="btn primary sm" id="btnAddCustomMcp">Save &amp; Connect</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="skill-editor-box" id="mcpJsonBox">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+                <span style="font-size:12px;color:var(--muted);font-family:var(--font-mono)" id="mcpConfigPathHint">config/mcp_servers.json</span>
+                <div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <button type="button" class="btn sm" id="btnMcpTplStdio">+ Stdio Sample</button>
+                  <button type="button" class="btn sm" id="btnMcpTplHttp">+ HTTP Sample</button>
+                  <button type="button" class="btn sm" id="btnMcpFormatJson">Format</button>
+                </div>
+              </div>
+              <div class="field" style="margin-bottom:8px">
+                <label for="mcpJsonEditor">Paste any standard <code>{"mcpServers": {...}}</code> snippet or edit your full config directly</label>
+                <textarea id="mcpJsonEditor" rows="9" spellcheck="false" placeholder='{\n  "mcpServers": {\n    "my-server": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-memory"]\n    }\n  }\n}' style="width:100%;min-height:165px;resize:vertical;font-family:var(--font-mono);font-size:12px;line-height:1.45"></textarea>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <span id="mcpJsonStatus" style="font-size:12px;color:var(--muted)"></span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn sm" id="btnCancelMcpJson">Cancel</button>
+                  <button type="button" class="btn sm" id="btnMergeMcpJson" data-tip="Add/merge pasted servers while keeping existing ones">Merge Pasted</button>
+                  <button type="button" class="btn primary sm" id="btnSaveMcpJson" data-tip="Save exact mcp_servers.json and reconnect">Save Full Config</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="mcpHubCard"></div>
+          </div>
 
           <div class="skill-toolbar">
             <div>
@@ -1519,7 +1590,12 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         },
         mcpPresets: [],
         mcpConfigured: {},
+        mcpSources: {},
+        mcpConnected: {},
         mcpCachedCounts: {},
+        mcpCachedTools: {},
+        mcpConfigPath: "",
+        mcpRawJson: "",
         mcpHealthMap: {},
         mcpTestingSet: {},
         skills: [],
@@ -2069,47 +2145,117 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             '<div class="setting-row"><div class="sr-left"><div class="sr-title">Local MCP Server</div><div class="sr-desc">Expose Reef agent tools over Named Pipe &amp; stdio.</div></div><div class="sr-right"><span class="badge accent">' + rpcCount + " RPC · " + coreCount + " Core Tools · Active</span></div></div>";
         }
         if ($("mcpHubCard")) {
+          const configuredMap = st.mcpConfigured || {};
+          const sourcesMap = st.mcpSources || {};
+          const connectedMap = st.mcpConnected || {};
           const counts = st.mcpCachedCounts || {};
+          const cachedToolsMap = st.mcpCachedTools || {};
           const healthMap = st.mcpHealthMap || {};
           const testingMap = st.mcpTestingSet || {};
-          const customRows = Object.entries(st.mcpConfigured || {})
-            .map(([k, cfg]) => {
-              const isHttp = !!(cfg.url && /^https?:\\/\\//i.test(String(cfg.url)));
-              const target = isHttp ? cfg.url : (cfg.command || "") + (Array.isArray(cfg.args) && cfg.args.length ? " " + cfg.args.join(" ") : "");
-              const tCount = typeof counts[k] === "number" ? counts[k] : null;
-              const h = healthMap[k] || null;
-              const isTesting = !!testingMap[k];
-              let healthBadge = '<span class="badge ' + (cfg.disabled ? "" : "ok") + '">' + (cfg.disabled ? "disabled" : "configured") + "</span>";
-              let healthErrLine = "";
-              if (isTesting) {
-                healthBadge = '<span class="badge warn">Testing...</span>';
-              } else if (h) {
-                if (h.alive) {
-                  healthBadge = '<span class="badge ok">Alive · ' + h.latency_ms + "ms · " + h.tool_count + " tools</span>";
-                } else {
-                  healthBadge = '<span class="badge" style="border-color:rgba(239,68,68,0.45);color:#f87171">Offline</span>';
-                  if (h.error) {
-                    healthErrLine = '<div style="font-size:11px;color:#f87171;margin-top:3px;word-break:break-word">' + esc(String(h.error).slice(0, 160)) + "</div>";
+          const entries = Object.entries(configuredMap);
+          let connectedCnt = 0;
+          let totalDiscoveredTools = 0;
+          for (const [k, cfg] of entries) {
+            const live = connectedMap[k];
+            const h = healthMap[k];
+            const isAlive = !!(live && live.alive) || !!(h && h.alive);
+            if (isAlive && !cfg.disabled) connectedCnt++;
+            const tc = (live && typeof live.tool_count === "number")
+              ? live.tool_count
+              : (h && h.alive && typeof h.tool_count === "number")
+              ? h.tool_count
+              : (typeof counts[k] === "number" ? counts[k] : 0);
+            if (!cfg.disabled) totalDiscoveredTools += tc;
+          }
+          if ($("mcpSummaryBadge")) {
+            $("mcpSummaryBadge").className = "badge " + (connectedCnt > 0 ? "ok" : "");
+            $("mcpSummaryBadge").textContent =
+              connectedCnt + " connected · " + entries.length + " configured" +
+              (totalDiscoveredTools > 0 ? " · " + totalDiscoveredTools + " tools" : "");
+          }
+          if ($("mcpConfigPathHint") && st.mcpConfigPath) {
+            $("mcpConfigPathHint").textContent = "Config: " + st.mcpConfigPath;
+          }
+          const customRows = entries.length
+            ? entries
+                .map(([k, cfg]) => {
+                  const isHttp = !!(cfg.url && /^https?:\\/\\//i.test(String(cfg.url)));
+                  const target = isHttp
+                    ? cfg.url
+                    : (cfg.command || "") + (Array.isArray(cfg.args) && cfg.args.length ? " " + cfg.args.join(" ") : "");
+                  const src = sourcesMap[k] || "global";
+                  const live = connectedMap[k] || null;
+                  const h = healthMap[k] || null;
+                  const isTesting = !!testingMap[k];
+                  const tCount = live && typeof live.tool_count === "number"
+                    ? live.tool_count
+                    : h && h.alive && typeof h.tool_count === "number"
+                    ? h.tool_count
+                    : typeof counts[k] === "number"
+                    ? counts[k]
+                    : null;
+                  const toolsList =
+                    (live && Array.isArray(live.tools) && live.tools.length ? live.tools : null) ||
+                    (h && Array.isArray(h.tools) && h.tools.length ? h.tools : null) ||
+                    (Array.isArray(cachedToolsMap[k]) && cachedToolsMap[k].length ? cachedToolsMap[k] : []);
+                  const envKeys = cfg.env && typeof cfg.env === "object" ? Object.keys(cfg.env) : [];
+                  let dotColor = "#64748b";
+                  let healthBadge = '<span class="badge">' + (cfg.disabled ? "Disabled" : "Not connected yet") + "</span>";
+                  let healthErrLine = "";
+                  if (cfg.disabled) {
+                    dotColor = "#64748b";
+                    healthBadge = '<span class="badge">Disabled</span>';
+                  } else if (isTesting) {
+                    dotColor = "#f59e0b";
+                    healthBadge = '<span class="badge warn">Connecting...</span>';
+                  } else if ((h && h.alive) || (live && live.alive)) {
+                    dotColor = "#22c55e";
+                    const latStr = h && typeof h.latency_ms === "number" ? " · " + h.latency_ms + "ms" : "";
+                    healthBadge = '<span class="badge ok">Connected' + latStr + (tCount !== null ? " · " + tCount + " tools" : "") + "</span>";
+                  } else if (h && h.alive === false) {
+                    dotColor = "#ef4444";
+                    healthBadge = '<span class="badge" style="border-color:rgba(239,68,68,0.45);color:#f87171">Offline</span>';
+                    if (h.error) {
+                      healthErrLine = '<div style="font-size:11px;color:#f87171;margin-top:3px;word-break:break-word">' + esc(String(h.error).slice(0, 180)) + "</div>";
+                    }
+                  } else if (tCount !== null && tCount > 0) {
+                    dotColor = "#38bdf8";
+                    healthBadge = '<span class="badge accent">Ready · ' + tCount + " cached tools</span>";
                   }
-                }
-              }
-              return (
-                '<div class="setting-row"><div class="sr-left"><div class="sr-title">' +
-                esc(k) +
-                ' <span class="badge">' + (isHttp ? "http/sse" : "stdio") + "</span>" +
-                (!h && tCount !== null ? ' <span class="badge accent">' + tCount + " tools</span>" : "") +
-                '</div><div class="sr-desc" style="font-family:var(--font-mono);word-break:break-all">' +
-                esc(target) +
-                "</div>" +
-                healthErrLine +
-                '</div><div class="sr-right" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
-                healthBadge +
-                '<button type="button" class="btn sm test-mcp-btn" data-id="' + esc(k) + '"' + (isTesting ? " disabled" : "") + '>Test</button>' +
-                '<button type="button" class="btn danger sm del-mcp" data-id="' + esc(k) + '">Remove</button>' +
-                "</div></div>"
-              );
-            })
-            .join("");
+                  const toolsDrawerHtml = toolsList.length
+                    ? '<details style="margin-top:5px"><summary style="font-size:11.5px;color:var(--sky);cursor:pointer;user-select:none">View ' +
+                      toolsList.length +
+                      ' discovered tool' + (toolsList.length === 1 ? "" : "s") +
+                      '</summary><div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;max-height:92px;overflow-y:auto">' +
+                      toolsList.map((tn) => '<span class="badge" style="font-family:var(--font-mono);font-size:10.5px">' + esc(tn) + "</span>").join("") +
+                      "</div></details>"
+                    : "";
+                  const envHintHtml = envKeys.length
+                    ? '<div style="font-size:11px;color:var(--muted);margin-top:2px">ENV: ' + esc(envKeys.join(", ")) + "</div>"
+                    : "";
+                  return (
+                    '<div class="setting-row"><div class="sr-left"><div class="sr-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                    '<span style="width:8px;height:8px;border-radius:999px;background:' + dotColor + ';display:inline-block;flex-shrink:0"></span>' +
+                    "<span>" + esc(k) + "</span>" +
+                    '<span class="badge">' + (isHttp ? "http/sse" : "stdio") + "</span>" +
+                    (src !== "global" ? '<span class="badge accent">' + esc(src) + "</span>" : "") +
+                    '</div><div class="sr-desc" style="font-family:var(--font-mono);word-break:break-all">' +
+                    esc(target) +
+                    "</div>" +
+                    envHintHtml +
+                    healthErrLine +
+                    toolsDrawerHtml +
+                    '</div><div class="sr-right" style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
+                    healthBadge +
+                    '<button type="button" class="btn sm test-mcp-btn" data-id="' + esc(k) + '"' + (isTesting || cfg.disabled ? " disabled" : "") + '>' + (live && live.alive ? "Retest" : "Connect") + "</button>" +
+                    '<button type="button" class="btn sm edit-mcp-btn" data-id="' + esc(k) + '">Edit</button>' +
+                    '<button type="button" class="btn sm toggle-custom-mcp" data-id="' + esc(k) + '" data-disabled="' + (cfg.disabled ? "true" : "false") + '">' + (cfg.disabled ? "Enable" : "Disable") + "</button>" +
+                    '<button type="button" class="btn danger sm del-mcp" data-id="' + esc(k) + '">Remove</button>' +
+                    "</div></div>"
+                  );
+                })
+                .join("")
+            : '<div class="setting-row"><div class="sr-desc">No external MCP servers configured yet. Click <strong>+ Add Server</strong> to fill in the form, or <strong>Edit / Paste JSON</strong> to paste any MCP JSON config directly (no file needed).</div></div>';
           const presetRows = (st.mcpPresets || [])
             .map((p) => {
               const envInputHtml = p.env_key
@@ -2127,20 +2273,17 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             })
             .join("");
           $("mcpHubCard").innerHTML =
-            presetRows +
+            '<div class="skill-dirs-hint" style="font-weight:600">Connected &amp; Configured Servers (' + entries.length + ")</div>" +
             customRows +
-            '<div class="setting-row"><div style="display:flex;gap:8px;width:100%;flex-wrap:wrap;align-items:center">' +
-            '<input type="text" id="mcpNewId" placeholder="Server ID" style="width:108px" />' +
-            '<select id="mcpNewTransport" style="width:108px"><option value="stdio">stdio</option><option value="http">HTTP / SSE</option></select>' +
-            '<input type="text" id="mcpNewCmd" placeholder="Command (e.g. npx) or URL (http://.../sse)" style="flex:1;min-width:160px" />' +
-            '<input type="text" id="mcpNewArgs" placeholder="Args (or Header: Key=Val)" style="flex:1;min-width:130px" />' +
-            '<input type="text" id="mcpNewEnv" placeholder="ENV (KEY=VAL, optional)" style="width:165px" />' +
-            '<button type="button" class="btn primary sm" id="btnAddCustomMcp">Add Server</button></div></div>';
+            '<div class="skill-dirs-hint" style="font-weight:600;border-top:1px solid var(--border)">One-Click Quick Presets</div>' +
+            presetRows;
           $("mcpHubCard").querySelectorAll(".toggle-mcp").forEach((b) =>
             b.addEventListener("click", () => {
               const pid = b.dataset.id;
               const envEl = $("mcpHubCard").querySelector('.mcp-preset-env[data-pid="' + pid + '"]');
               const envVal = envEl ? envEl.value.trim() : "";
+              if (b.dataset.enable === "true") st.mcpTestingSet[pid] = true;
+              renderTools();
               vscode.postMessage({ type: "toggleMcpPreset", presetId: pid, enable: b.dataset.enable === "true", envVal });
               if (envEl) envEl.value = "";
             })
@@ -2153,44 +2296,61 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
               vscode.postMessage({ type: "testMcpServer", server: sid });
             })
           );
+          $("mcpHubCard").querySelectorAll(".edit-mcp-btn").forEach((b) =>
+            b.addEventListener("click", () => {
+              const sid = b.dataset.id;
+              const cfg = (st.mcpConfigured || {})[sid];
+              if (!cfg) return;
+              const isHttp = !!(cfg.url && /^https?:\\/\\//i.test(String(cfg.url)));
+              if ($("mcpJsonBox")) $("mcpJsonBox").classList.remove("show");
+              if ($("mcpFormBox")) $("mcpFormBox").classList.add("show");
+              if ($("mcpNewId")) $("mcpNewId").value = sid;
+              if ($("mcpNewTransport")) {
+                $("mcpNewTransport").value = isHttp ? "http" : "stdio";
+                $("mcpNewTransport").dispatchEvent(new Event("change"));
+              }
+              if ($("mcpNewCmd")) $("mcpNewCmd").value = isHttp ? (cfg.url || "") : (cfg.command || "");
+              if ($("mcpNewArgs")) {
+                $("mcpNewArgs").value = isHttp
+                  ? Object.entries(cfg.headers || {}).map(([hk, hv]) => hk + "=" + hv).join(", ")
+                  : Array.isArray(cfg.args) ? cfg.args.join(" ") : "";
+              }
+              if ($("mcpNewEnv")) {
+                $("mcpNewEnv").value = Object.entries(cfg.env || {}).map(([ek, ev]) => ek + "=" + ev).join("\\n");
+              }
+              if ($("mcpFormStatus")) $("mcpFormStatus").textContent = "Editing server '" + sid + "'";
+              if ($("mcpNewId")) $("mcpNewId").focus();
+            })
+          );
+          $("mcpHubCard").querySelectorAll(".toggle-custom-mcp").forEach((b) =>
+            b.addEventListener("click", () => {
+              const sid = b.dataset.id;
+              const cfg = (st.mcpConfigured || {})[sid];
+              if (!cfg) return;
+              const nextDisabled = b.dataset.disabled !== "true";
+              vscode.postMessage({
+                type: "addCustomMcp",
+                id: sid,
+                command: cfg.command || undefined,
+                args: cfg.args || [],
+                url: cfg.url || undefined,
+                headers: cfg.headers || undefined,
+                env: cfg.env || undefined,
+                cwd: cfg.cwd || undefined,
+                disabled: nextDisabled,
+                autoTest: !nextDisabled,
+              });
+              showToast((nextDisabled ? "Disabled" : "Enabled") + " MCP server " + sid);
+            })
+          );
           $("mcpHubCard").querySelectorAll(".del-mcp").forEach((b) =>
             b.addEventListener("click", () => {
               delete st.mcpHealthMap[b.dataset.id];
+              delete st.mcpConnected[b.dataset.id];
               vscode.postMessage({ type: "removeCustomMcp", id: b.dataset.id });
               showToast("Removed MCP server " + b.dataset.id);
             })
           );
-          if ($("btnAddCustomMcp")) {
-            $("btnAddCustomMcp").addEventListener("click", () => {
-              const id = $("mcpNewId").value.trim();
-              const tr = $("mcpNewTransport") ? $("mcpNewTransport").value : "stdio";
-              const target = $("mcpNewCmd").value.trim();
-              const extra = $("mcpNewArgs").value.trim();
-              const envRaw = $("mcpNewEnv") ? $("mcpNewEnv").value.trim() : "";
-              if (!id || !target) return;
-              const env = {};
-              if (envRaw) {
-                envRaw.split(",").forEach((pair) => {
-                  const idx = pair.indexOf("=");
-                  if (idx > 0) env[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-                });
-              }
-              if (tr === "http" || /^https?:\\/\\//i.test(target)) {
-                const headers = {};
-                if (extra) {
-                  extra.split(",").forEach((pair) => {
-                    const idx = pair.indexOf("=");
-                    if (idx > 0) headers[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-                  });
-                }
-                vscode.postMessage({ type: "addCustomMcp", id, url: target, headers, env });
-              } else {
-                const args = extra ? extra.split(/\\s+/) : [];
-                vscode.postMessage({ type: "addCustomMcp", id, command: target, args, env });
-              }
-              showToast("Added MCP server " + id);
-            });
-          }
         }
         renderSkillsList();
         if ($("recipesSchedCard")) {
@@ -2688,13 +2848,187 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
         showToast("Shell & PC permissions updated");
       });
 
-      // Tools, MCP Health, Recipes & Schedules Forms
+      // Tools, MCP Hub Form & Inline JSON Config Editor, Health, Recipes & Schedules
+      function parseKeyValuePairs(raw) {
+        const out = {};
+        if (!raw) return out;
+        String(raw)
+          .split(/[\\r\\n,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .forEach((pair) => {
+            const idx = pair.indexOf("=");
+            if (idx > 0) {
+              const k = pair.slice(0, idx).trim();
+              const v = pair.slice(idx + 1).trim();
+              if (k) out[k] = v;
+            }
+          });
+        return out;
+      }
+
+      if ($("mcpNewTransport")) {
+        $("mcpNewTransport").addEventListener("change", () => {
+          const isHttp = $("mcpNewTransport").value === "http";
+          if ($("mcpNewCmdLbl")) $("mcpNewCmdLbl").textContent = isHttp ? "Server URL" : "Command";
+          if ($("mcpNewCmd")) {
+            $("mcpNewCmd").placeholder = isHttp
+              ? "https://mcp.example.com/mcp or http://127.0.0.1:8080/sse"
+              : "e.g. npx, uvx, node, python, C:\\\\path\\\\server.exe";
+          }
+          if ($("mcpNewArgsLbl")) $("mcpNewArgsLbl").textContent = isHttp ? "HTTP Headers (KEY=VALUE, optional)" : "Arguments (space-separated)";
+          if ($("mcpNewArgs")) {
+            $("mcpNewArgs").placeholder = isHttp
+              ? "Authorization=Bearer your_token"
+              : "e.g. -y @modelcontextprotocol/server-memory";
+          }
+        });
+      }
+      if ($("btnToggleMcpForm")) {
+        $("btnToggleMcpForm").addEventListener("click", () => {
+          if ($("mcpJsonBox")) $("mcpJsonBox").classList.remove("show");
+          if ($("mcpFormBox")) {
+            const opening = !$("mcpFormBox").classList.contains("show");
+            $("mcpFormBox").classList.toggle("show");
+            if (opening) {
+              if ($("mcpFormStatus")) $("mcpFormStatus").textContent = "";
+              if ($("mcpNewId")) $("mcpNewId").focus();
+            }
+          }
+        });
+      }
+      if ($("btnCancelMcpForm")) {
+        $("btnCancelMcpForm").addEventListener("click", () => {
+          if ($("mcpFormBox")) $("mcpFormBox").classList.remove("show");
+        });
+      }
+      if ($("btnAddCustomMcp")) {
+        $("btnAddCustomMcp").addEventListener("click", () => {
+          const id = $("mcpNewId") ? $("mcpNewId").value.trim() : "";
+          const tr = $("mcpNewTransport") ? $("mcpNewTransport").value : "stdio";
+          const target = $("mcpNewCmd") ? $("mcpNewCmd").value.trim() : "";
+          const extra = $("mcpNewArgs") ? $("mcpNewArgs").value.trim() : "";
+          const envRaw = $("mcpNewEnv") ? $("mcpNewEnv").value.trim() : "";
+          if (!id || !target) {
+            if ($("mcpFormStatus")) $("mcpFormStatus").textContent = "Server Name and Command/URL are required.";
+            showToast("Server Name and Command/URL are required");
+            return;
+          }
+          const env = parseKeyValuePairs(envRaw);
+          st.mcpTestingSet[id] = true;
+          if (tr === "http" || /^https?:\\/\\//i.test(target)) {
+            const headers = parseKeyValuePairs(extra);
+            vscode.postMessage({ type: "addCustomMcp", id, url: target, headers, env, autoTest: true });
+          } else {
+            const args = extra ? extra.split(/\\s+/).filter(Boolean) : [];
+            vscode.postMessage({ type: "addCustomMcp", id, command: target, args, env, autoTest: true });
+          }
+          if ($("mcpNewId")) $("mcpNewId").value = "";
+          if ($("mcpNewCmd")) $("mcpNewCmd").value = "";
+          if ($("mcpNewArgs")) $("mcpNewArgs").value = "";
+          if ($("mcpNewEnv")) $("mcpNewEnv").value = "";
+          if ($("mcpFormBox")) $("mcpFormBox").classList.remove("show");
+          renderTools();
+          showToast("Saved MCP server '" + id + "' — connecting...");
+        });
+      }
+      if ($("btnToggleMcpJson")) {
+        $("btnToggleMcpJson").addEventListener("click", () => {
+          if ($("mcpFormBox")) $("mcpFormBox").classList.remove("show");
+          if ($("mcpJsonBox")) {
+            const opening = !$("mcpJsonBox").classList.contains("show");
+            $("mcpJsonBox").classList.toggle("show");
+            if (opening) {
+              if ($("mcpJsonEditor")) {
+                $("mcpJsonEditor").value = st.mcpRawJson || JSON.stringify({ mcpServers: st.mcpConfigured || {} }, null, 2);
+              }
+              if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "";
+              if ($("mcpJsonEditor")) $("mcpJsonEditor").focus();
+            }
+          }
+        });
+      }
+      if ($("btnCancelMcpJson")) {
+        $("btnCancelMcpJson").addEventListener("click", () => {
+          if ($("mcpJsonBox")) $("mcpJsonBox").classList.remove("show");
+        });
+      }
+      if ($("btnMcpTplStdio")) {
+        $("btnMcpTplStdio").addEventListener("click", () => {
+          const ed = $("mcpJsonEditor");
+          if (!ed) return;
+          let obj = { mcpServers: {} };
+          try {
+            const cur = JSON.parse(ed.value || "{}");
+            obj = cur.mcpServers ? cur : { mcpServers: cur };
+          } catch {}
+          obj.mcpServers["my-stdio-server"] = {
+            command: "npx",
+            args: ["-y", "@modelcontextprotocol/server-filesystem", "C:/path/to/folder"],
+            env: {},
+          };
+          ed.value = JSON.stringify(obj, null, 2);
+          if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Inserted stdio server sample.";
+        });
+      }
+      if ($("btnMcpTplHttp")) {
+        $("btnMcpTplHttp").addEventListener("click", () => {
+          const ed = $("mcpJsonEditor");
+          if (!ed) return;
+          let obj = { mcpServers: {} };
+          try {
+            const cur = JSON.parse(ed.value || "{}");
+            obj = cur.mcpServers ? cur : { mcpServers: cur };
+          } catch {}
+          obj.mcpServers["my-http-server"] = {
+            url: "https://mcp.example.com/mcp",
+            headers: { Authorization: "Bearer YOUR_TOKEN" },
+          };
+          ed.value = JSON.stringify(obj, null, 2);
+          if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Inserted HTTP/SSE server sample.";
+        });
+      }
+      if ($("btnMcpFormatJson")) {
+        $("btnMcpFormatJson").addEventListener("click", () => {
+          const ed = $("mcpJsonEditor");
+          if (!ed) return;
+          try {
+            ed.value = JSON.stringify(JSON.parse(ed.value || "{}"), null, 2);
+            if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "JSON formatted cleanly.";
+          } catch (err) {
+            if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Invalid JSON: " + err.message;
+          }
+        });
+      }
+      function submitInlineMcpJson(replaceMode) {
+        const ed = $("mcpJsonEditor");
+        const raw = ed ? ed.value.trim() : "";
+        if (!raw) {
+          if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Please paste or enter JSON config first.";
+          return;
+        }
+        try {
+          JSON.parse(raw);
+        } catch (err) {
+          if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Invalid JSON syntax: " + err.message;
+          showToast("Invalid MCP JSON syntax");
+          return;
+        }
+        if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = "Saving & connecting...";
+        vscode.postMessage({ type: "importMcpJson", rawJson: raw, replace: !!replaceMode });
+      }
+      if ($("btnMergeMcpJson")) {
+        $("btnMergeMcpJson").addEventListener("click", () => submitInlineMcpJson(false));
+      }
+      if ($("btnSaveMcpJson")) {
+        $("btnSaveMcpJson").addEventListener("click", () => submitInlineMcpJson(true));
+      }
       if ($("btnTestAllMcp")) {
         $("btnTestAllMcp").addEventListener("click", () => {
           Object.keys(st.mcpConfigured || {}).forEach((k) => { st.mcpTestingSet[k] = true; });
           renderTools();
           vscode.postMessage({ type: "testMcpServer", server: "" });
-          showToast("Testing all configured MCP servers...");
+          showToast("Connecting & testing all configured MCP servers...");
         });
       }
       if ($("btnImportMcpJson")) {
@@ -2891,7 +3225,9 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             break;
           case "mcpHealthResult": {
             const list = Array.isArray(msg.results) ? msg.results : [];
+            if (msg.connected) st.mcpConnected = msg.connected;
             if (msg.cachedToolCounts) st.mcpCachedCounts = msg.cachedToolCounts;
+            if (msg.cachedTools) st.mcpCachedTools = msg.cachedTools;
             for (const r of list) {
               if (r && r.server) {
                 st.mcpHealthMap[r.server] = r;
@@ -2902,10 +3238,33 @@ function buildSettingsPanelHtml(webview, extensionUri, initialSection = "general
             renderTools();
             break;
           }
+          case "mcpConfigSaved": {
+            if (msg.ok) {
+              if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = msg.message || "Saved MCP config.";
+              if ($("mcpJsonBox")) $("mcpJsonBox").classList.remove("show");
+              showToast(msg.message || ("Saved MCP server " + (msg.id || "")));
+            } else {
+              const errTxt = "Error: " + (msg.error || "failed");
+              if ($("mcpJsonStatus")) $("mcpJsonStatus").textContent = errTxt;
+              if ($("mcpFormStatus")) $("mcpFormStatus").textContent = errTxt;
+              showToast(errTxt);
+            }
+            break;
+          }
           case "mcpHubList":
             st.mcpPresets = msg.presets || [];
             if (msg.configured) st.mcpConfigured = msg.configured;
+            if (msg.sources) st.mcpSources = msg.sources;
+            if (msg.connected) st.mcpConnected = msg.connected;
             if (msg.cachedToolCounts) st.mcpCachedCounts = msg.cachedToolCounts;
+            if (msg.cachedTools) st.mcpCachedTools = msg.cachedTools;
+            if (msg.configPath !== undefined) st.mcpConfigPath = msg.configPath;
+            if (msg.rawJson !== undefined) {
+              st.mcpRawJson = msg.rawJson;
+              if ($("mcpJsonEditor") && !$("mcpJsonBox").classList.contains("show")) {
+                $("mcpJsonEditor").value = msg.rawJson;
+              }
+            }
             if (msg.skills) st.skills = msg.skills;
             if (msg.workspaceSkillsDir) st.workspaceSkillsDir = msg.workspaceSkillsDir;
             if (msg.globalSkillsDir) st.globalSkillsDir = msg.globalSkillsDir;

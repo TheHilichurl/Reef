@@ -425,6 +425,10 @@ pub struct SystemConfig {
     pub auto_verify_edits: bool,
     pub safe_cmd_gate: bool,
     pub auto_mcp_delegation: bool,
+    /// When `true` (default), main agent runs have NO artificial tool-turn cap (stops on completion, budget cap, or Stop button).
+    #[serde(default = "default_true")]
+    pub unlimited_tool_turns: bool,
+    /// Optional tool-turn limit when `unlimited_tool_turns = false` (0 = unlimited).
     pub max_worker_tool_turns: u32,
     pub max_concurrent_tasks: usize,
     pub max_verify_retries: u32,
@@ -540,7 +544,8 @@ impl Default for SystemConfig {
             auto_verify_edits: true,
             safe_cmd_gate: false,
             auto_mcp_delegation: true,
-            max_worker_tool_turns: 64,
+            unlimited_tool_turns: true,
+            max_worker_tool_turns: 0,
             max_concurrent_tasks: 6,
             max_verify_retries: 2,
             orchestrator_provider: "meoai".to_string(),
